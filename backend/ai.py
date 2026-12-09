@@ -8,13 +8,16 @@ import os
 import re
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlsplit
+
+import httpx
 
 from backend.models import ExtensionFinding
 
 log = logging.getLogger(__name__)
 
 try:  # pragma: no cover - optional dependency
-    from openai import OpenAI
+    from openai import DefaultHttpxClient, OpenAI
 except ImportError:  # pragma: no cover - optional dependency
     OpenAI = None  # type: ignore[assignment]
 
@@ -39,47 +42,51 @@ if _env_path.exists():
 PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     "groq": {
         "base_url": "https://api.groq.com/openai/v1",
-        "default_model": "llama-3.3-70b-versatile",
+        "default_model": "openai/gpt-oss-20b",
     },
     "openai": {
         "base_url": "https://api.openai.com/v1",
-        "default_model": "gpt-4o-mini",
+        "default_model": "gpt-5.4-mini",
     },
     "gemini": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "default_model": "gemini-2.0-flash",
+        "default_model": "gemini-3.5-flash-lite",
     },
     "openrouter": {
         "base_url": "https://openrouter.ai/api/v1",
-        "default_model": "meta-llama/llama-3.3-70b-instruct",
+        "default_model": "openai/gpt-oss-20b",
     },
     "together": {
-        "base_url": "https://api.together.xyz/v1",
-        "default_model": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        "base_url": "https://api.together.ai/v1",
+        "default_model": "Qwen/Qwen3.8-Flash",
     },
     "mistral": {
         "base_url": "https://api.mistral.ai/v1",
-        "default_model": "mistral-large-latest",
+        "default_model": "mistral-small-latest",
     },
     "deepseek": {
         "base_url": "https://api.deepseek.com/v1",
-        "default_model": "deepseek-chat",
+        "default_model": "deepseek-flash",
     },
     "huggingface": {
-        "base_url": "https://api-inference.huggingface.co/v1/",
-        "default_model": "meta-llama/Llama-3.3-70B-Instruct",
+        "base_url": "https://router.huggingface.co/v1",
+        "default_model": "deepseek-ai/DeepSeek-V4.1-Flash",
     },
     "xai": {
         "base_url": "https://api.x.ai/v1",
-        "default_model": "grok-3-mini-fast",
+        "default_model": "grok-4.7",
     },
     "cerebras": {
         "base_url": "https://api.cerebras.ai/v1",
-        "default_model": "llama-3.3-70b",
+        "default_model": "gpt-oss-120b",
     },
     "sambanova": {
         "base_url": "https://api.sambanova.ai/v1",
-        "default_model": "Meta-Llama-3.3-70B-Instruct",
+        "default_model": "gpt-oss-120b",
+    },
+    "cloudflare": {
+        "base_url": "",
+        "default_model": "@cf/meta/llama-3.1-8b-instruct",
     },
 }
 
@@ -115,50 +122,163 @@ def _server_provider() -> str:
     return "groq"
 
 
-def _make_client(ai_config: dict[str, str] | None = None):
-    """Create an OpenAI-compatible client.
+def _provider_endpoint(config: dict[str, str]) -> str:
+    provider = config.get("provider", "custom")
+    if provider == "cloudflare":
+        account_id = config.get("account_id", "").strip()
+        if re.fullmatch(r"[a-fA-F0-9]{32}", account_id):
+            return f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
+        return ""
+    if provider == "custom":
+        base_url = config.get("base_url", "").strip().rstrip("/")
+        allowed = {
+            url.strip().rstrip("/")
+            for url in os.getenv("MANIFESTGUARD_AI_ALLOWED_BASE_URLS", "").split(",")
+            if url.strip()
+        }
+        return base_url if base_url in allowed else ""
+    return PROVIDER_PRESETS.get(provider, {}).get("base_url", "")
 
-    If `ai_config` is provided (from user request headers), uses that config.
-    Otherwise falls back to server .env variables.
-    Returns (client, model_name) tuple, or (None, None) if unavailable.
-    """
+
+def _make_client(ai_config: dict[str, str] | None = None):
+    """Create an OpenAI-compatible client using request credentials or server settings."""
     if OpenAI is None:
         return None, None
 
-    if ai_config and ai_config.get("api_key"):
-        # User-provided config
-        provider = ai_config.get("provider", "custom")
-        api_key = ai_config["api_key"]
-        preset = PROVIDER_PRESETS.get(provider, {})
-
-        base_url = preset.get("base_url", "")
-        model = ai_config.get("model") or preset.get("default_model", "")
-        account_id = ai_config.get("account_id", "")
-        if provider == "cloudflare":
-            if not re.fullmatch(r"[a-fA-F0-9]{32}", account_id):
-                return None, None
-            base_url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
-            model = model or "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
-        elif provider == "custom":
-            base_url = ai_config.get("base_url", "").strip().rstrip("/")
-            allowed = {
-                url.strip().rstrip("/")
-                for url in os.getenv("MANIFESTGUARD_AI_ALLOWED_BASE_URLS", "").split(",")
-                if url.strip()
-            }
-            if base_url not in allowed:
-                return None, None
-
-        if not base_url or not model:
-            return None, None
-
-        return OpenAI(api_key=api_key, base_url=base_url, timeout=12, max_retries=0), model
-
-    # Fallback to server .env
-    api_key = _api_key()
-    if not api_key:
+    if ai_config is None:
+        api_key, base_url, model = _api_key(), _base_url(), _model_name()
+    else:
+        api_key = ai_config.get("api_key", "").strip()
+        base_url = _provider_endpoint(ai_config)
+        preset = PROVIDER_PRESETS.get(ai_config.get("provider", ""), {})
+        model = ai_config.get("model", "").strip() or preset.get("default_model", "")
+    if not api_key or not base_url or not model:
         return None, None
-    return OpenAI(api_key=api_key, base_url=_base_url(), timeout=12, max_retries=0), _model_name()
+    http_client = DefaultHttpxClient(follow_redirects=False)
+    return OpenAI(api_key=api_key, base_url=base_url, timeout=12, max_retries=0, http_client=http_client), model
+
+
+def _completion_options(ai_config: dict[str, str] | None, token_limit: int) -> dict[str, Any]:
+    endpoint = _provider_endpoint(ai_config) if ai_config is not None else _base_url()
+    host = urlsplit(endpoint).hostname
+    if host in {"api.openai.com", "api.groq.com"}:
+        return {"max_completion_tokens": token_limit}
+    if host == "api.deepseek.com":
+        return {"max_tokens": token_limit, "extra_body": {"thinking": {"type": "disabled"}}}
+    return {"max_tokens": token_limit}
+
+
+def _complete(client, model: str, config: dict[str, str] | None, token_limit: int, messages: list[dict]):
+    try:
+        return client.chat.completions.create(
+            model=model, messages=messages, **_completion_options(config, token_limit)
+        )
+    finally:
+        client.close()
+
+
+_NON_CHAT_ID = re.compile(
+    r"(?:^|[-_/])(?:audio|embed|embedding|realtime|live|tts|stt|transcribe|whisper|"
+    r"image|imagen|veo|video|moderation|guard|safety|rerank|instruct-only)(?:$|[-_./])"
+    r"|(?:^|[-_/])(?:dall-e|omni-moderation|chatgpt-image|computer-use|sora|deep-research)(?:$|[-_./])",
+    re.IGNORECASE,
+)
+
+
+def _catalog_model_id(provider: str, item: dict[str, Any]) -> str:
+    if item.get("active") is False:
+        return ""
+    if provider == "gemini":
+        methods = item.get("supportedGenerationMethods")
+        if not isinstance(methods, list) or "generateContent" not in methods:
+            return ""
+    capabilities = item.get("capabilities")
+    if provider == "mistral" and isinstance(capabilities, dict) and capabilities.get("completion_chat") is False:
+        return ""
+    if provider == "together" and item.get("type") not in (None, "chat", "language", "vision"):
+        return ""
+    architecture = item.get("architecture")
+    outputs = architecture.get("output_modalities") if isinstance(architecture, dict) else None
+    if isinstance(outputs, list) and "text" not in outputs:
+        return ""
+    model_id = item.get("name" if provider in {"gemini", "cloudflare"} else "id")
+    if not isinstance(model_id, str):
+        return ""
+    model_id = model_id.removeprefix("models/") if provider == "gemini" else model_id
+    if not re.fullmatch(r"[a-zA-Z0-9_@.][a-zA-Z0-9_@./:+-]{0,239}", model_id) or _NON_CHAT_ID.search(model_id):
+        return ""
+    if provider == "openai" and not re.match(r"^(?:gpt-|chatgpt-|o\d|ft:)", model_id):
+        return ""
+    if provider == "openai" and re.search(r"codex|instruct|search", model_id):
+        return ""
+    if provider == "gemini" and not model_id.startswith(("gemini-", "gemma-")):
+        return ""
+    return model_id
+
+
+def _provider_error(status: int) -> str:
+    if status in (401, 403):
+        return "The provider declined access. Check your API key and its permissions."
+    if status == 402:
+        return "The provider requires credits or an active billing plan."
+    if status == 429:
+        return "The provider rate limit or quota was reached."
+    return "The provider could not complete the request. Try again or check your provider settings."
+
+
+async def discover_ai_models(config: dict[str, str]) -> dict[str, Any]:
+    api_key = config.get("api_key", "").strip()
+    provider = config.get("provider", "")
+    base_url = _provider_endpoint(config)
+    if not api_key or not base_url:
+        return {"models": [], "message": "Enter an API key and check the provider settings."}
+
+    url = base_url.rstrip("/") + "/models"
+    headers = {"Authorization": f"Bearer {api_key}"}
+    params: dict[str, str] = {}
+    result_field = "data"
+    if provider == "gemini":
+        url = "https://generativelanguage.googleapis.com/v1beta/models"
+        headers = {"x-goog-api-key": api_key}
+        params = {"pageSize": "1000"}
+        result_field = "models"
+    elif provider == "cloudflare":
+        url = base_url.removesuffix("/v1") + "/models/search"
+        params = {"task": "Text Generation", "per_page": "100"}
+        result_field = "result"
+    elif provider == "openrouter":
+        url += "/user"
+
+    try:
+        async with asyncio.timeout(12), httpx.AsyncClient(follow_redirects=False, timeout=10) as client:
+            async with client.stream("GET", url, headers=headers, params=params) as response:
+                if response.status_code in (404, 405, 501):
+                    return {"models": [], "message": "This endpoint does not provide a model list. Enter a model ID manually."}
+                if not response.is_success:
+                    return {"models": [], "message": _provider_error(response.status_code)}
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > 5_000_000:
+                        return {"models": [], "message": "The provider model list was too large. Enter a model ID manually."}
+        catalog = json.loads(body)
+        items = catalog if provider == "together" and isinstance(catalog, list) else (
+            catalog.get(result_field) if isinstance(catalog, dict) else None
+        )
+        if not isinstance(items, list):
+            return {"models": [], "message": "This provider returned an unsupported model list. Enter a model ID manually."}
+    except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError):
+        return {"models": [], "message": "Could not load the provider's model list. Try again or enter a model ID manually."}
+
+    model_ids = {_catalog_model_id(provider, item) for item in items if isinstance(item, dict)}
+    models = sorted(model_ids - {""})
+    return {
+        "models": models,
+        "message": (
+            "Use Test Connection to verify that your key can run the selected model."
+            if models else "No text chat models were found. You can still enter a model ID manually."
+        ),
+    }
 
 
 def _make_client_legacy():
@@ -206,11 +326,8 @@ def build_ai_summary(finding: ExtensionFinding, ai_config: dict[str, str] | None
     )
 
     try:
-        response = client.chat.completions.create(
-            model=model,
-            temperature=0.3,
-            max_tokens=500,
-            messages=[
+        response = _complete(
+            client, model, ai_config, 1024, [
                 {"role": "system", "content": _EVIDENCE_INSTRUCTIONS},
                 {"role": "user", "content": prompt},
             ],
@@ -407,11 +524,7 @@ async def chat_about_extension(context: dict[str, Any], user_message: str, ai_co
 
     try:
         response = await asyncio.to_thread(
-            client.chat.completions.create,
-            model=model,
-            temperature=0.0,
-            max_tokens=150,
-            messages=[
+            _complete, client, model, ai_config, 768, [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": f"Scan evidence:\n{evidence}\n\nQuestion:\n{user_message}"},
             ],
@@ -432,17 +545,15 @@ async def test_ai_connection(ai_config: dict[str, str]) -> dict[str, Any]:
 
     try:
         response = await asyncio.to_thread(
-            client.chat.completions.create,
-            model=model,
-            temperature=0.0,
-            max_tokens=20,
-            messages=[{"role": "user", "content": "Say 'Connection successful' in exactly 2 words."}],
+            _complete, client, model, ai_config, 512, [
+                {"role": "user", "content": "Say 'Connection successful' in exactly 2 words."},
+            ],
         )
-        reply = response.choices[0].message.content or ""
-        return {"success": True, "message": f"Connected to {ai_config.get('provider', 'custom')} using model {model}. Response: {reply[:50]}"}
-    except Exception as e:
-        error_msg = str(e)
-        # Sanitize - don't leak API keys in error messages
-        if ai_config.get("api_key") and ai_config["api_key"] in error_msg:
-            error_msg = error_msg.replace(ai_config["api_key"], "***")
-        return {"success": False, "message": f"Connection failed: {error_msg[:200]}"}
+        reply = response.choices[0].message.content if response.choices else None
+        if not reply or not reply.strip():
+            return {"success": False, "message": "The provider accepted the request but returned no text. Try a different model."}
+        return {"success": True, "message": f"Connected using {model}."}
+    except Exception as error:
+        status = getattr(error, "status_code", 0)
+        message = "The selected model is unavailable to this key. Load models or check the model ID." if status == 404 else _provider_error(status)
+        return {"success": False, "message": message}

@@ -17,7 +17,9 @@ from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
-from backend.ai import build_ai_summary, test_ai_connection
+import httpx
+
+from backend.ai import build_ai_summary, discover_ai_models, test_ai_connection
 from backend.crx_analyzer import CrxDownloadResult, extract_crx
 from backend.database import Database
 from backend.intel_burst import DomainIntelResult, IntelBurstReport, compute_anomaly_boost
@@ -171,7 +173,7 @@ class ScanRegressionTests(unittest.TestCase):
         completion = Mock(return_value=SimpleNamespace(choices=[
             SimpleNamespace(message=SimpleNamespace(content="Source is unavailable. Review its browser access."))
         ]))
-        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=completion)))
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=completion)), close=Mock())
         with patch("backend.ai._make_client", return_value=(client, "test-model")):
             self.assertIn("Source is unavailable", build_ai_summary(finding))
         messages = completion.call_args.kwargs["messages"]
@@ -350,6 +352,47 @@ class AIProviderTests(unittest.IsolatedAsyncioTestCase):
             })
         self.assertFalse(response["success"])
         client.assert_not_called()
+
+    async def test_gemini_catalog_uses_request_key_and_filters_non_chat_models(self) -> None:
+        def provider(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.url.path, "/v1beta/models")
+            self.assertEqual(request.headers["x-goog-api-key"], "user-key")
+            self.assertNotIn("user-key", str(request.url))
+            return httpx.Response(200, json={"models": [
+                {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-flash-tts", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-embedding", "supportedGenerationMethods": ["embedContent"]},
+            ]})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+        with patch("backend.ai.httpx.AsyncClient", return_value=client):
+            result = await discover_ai_models({"provider": "gemini", "api_key": "user-key"})
+        self.assertEqual(result["models"], ["gemini-3.5-flash-lite"])
+
+    async def test_discovery_rejects_unapproved_endpoint_and_never_uses_server_key(self) -> None:
+        with patch.dict("os.environ", {"MANIFESTGUARD_AI_ALLOWED_BASE_URLS": "", "GROQ_API_KEY": "server-key"}), patch(
+            "backend.ai.httpx.AsyncClient"
+        ) as client:
+            for config in (
+                {"provider": "openai"},
+                {"provider": "custom", "api_key": "user-key", "base_url": "https://example.com/v1"},
+                {"provider": "cloudflare", "api_key": "user-key", "account_id": "invalid"},
+            ):
+                self.assertEqual((await discover_ai_models(config))["models"], [])
+        client.assert_not_called()
+
+    async def test_connection_test_sends_modern_openai_parameters_and_requires_text(self) -> None:
+        reply = SimpleNamespace(content="Connection successful")
+        completion = Mock(return_value=SimpleNamespace(choices=[SimpleNamespace(message=reply)]))
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=completion)), close=Mock())
+        config = {"provider": "openai", "api_key": "user-key"}
+        with patch("backend.ai._make_client", return_value=(client, "gpt-5.4-mini")):
+            self.assertTrue((await test_ai_connection(config))["success"])
+            reply.content = ""
+            self.assertFalse((await test_ai_connection(config))["success"])
+        self.assertEqual(completion.call_args.kwargs["max_completion_tokens"], 512)
+        self.assertNotIn("temperature", completion.call_args.kwargs)
+        self.assertEqual(client.close.call_count, 2)
 
 
 if __name__ == "__main__":

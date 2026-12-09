@@ -352,26 +352,35 @@ def _extract_ai_config(request: Request) -> dict[str, str] | None:
     }
 
 
-class AITestPayload(BaseModel):
+class AIProviderPayload(BaseModel):
     provider: str
     apiKey: str
     model: str = ""
     baseUrl: str = ""
     accountId: str = ""
 
+    def to_config(self) -> dict[str, str]:
+        return {
+            "provider": self.provider,
+            "api_key": self.apiKey,
+            "model": self.model,
+            "base_url": self.baseUrl,
+            "account_id": self.accountId,
+        }
+
 
 @router.post("/settings/ai/test")
-async def test_ai_provider(payload: AITestPayload) -> dict:
+async def test_ai_provider(payload: AIProviderPayload) -> dict:
     """Test a user-provided AI provider connection."""
     from backend.ai import test_ai_connection
-    ai_config = {
-        "provider": payload.provider,
-        "api_key": payload.apiKey,
-        "model": payload.model,
-        "base_url": payload.baseUrl,
-        "account_id": payload.accountId,
-    }
-    return await test_ai_connection(ai_config)
+    return await test_ai_connection(payload.to_config())
+
+
+@router.post("/settings/ai/models")
+async def list_ai_models(payload: AIProviderPayload) -> dict:
+    """Fetch the provider's model catalog using request credentials."""
+    from backend.ai import discover_ai_models
+    return await discover_ai_models(payload.to_config())
 
 
 @router.get("/settings/ai/providers")

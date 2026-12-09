@@ -146,25 +146,13 @@ graph TD
 
 ## AI Provider Support (BYOK)
 
-Open **AI settings**, select a provider and model, enter an API key, then choose **Test Connection** and **Save**. Select **Add AI explanations** before scanning to include summaries in the report. Open an extension's **AI** tab to ask what it can access, what drove the verdict, and what evidence to verify next.
+Open **AI settings**, select a provider, and enter your API key. Choose **Load models** to fetch the provider's current catalog. Pick a model, enter an exact model ID, or leave the field blank to use the preset shown. Choose **Test Connection** to verify that your key can run the selected model, then choose **Save**. Some providers return a shared catalog, so access and billing can vary by account. The connection test sends a short prompt and may use provider credits.
+
+Select **Add AI explanations** before scanning to include summaries in the report. Open an extension's **AI** tab to ask what it can access, what drove the verdict, and what evidence to verify next.
 
 The provider receives selected findings and coverage details. The scanner assigns the verdict before AI generates its explanation. The dashboard saves the key in browser storage and sends it for AI requests. The backend uses it for the request without persisting it. Custom base URLs require the backend operator to list them in `MANIFESTGUARD_AI_ALLOWED_BASE_URLS`.
 
-| Provider | Free Tier | Default Model |
-|----------|:---------:|---------------|
-| ⚡ Groq | ✅ | llama-3.3-70b-versatile |
-| 💎 Google Gemini | ✅ | gemini-2.0-flash |
-| 🤗 Hugging Face | ✅ | Llama-3.3-70B-Instruct |
-| 🧠 Cerebras | ✅ | llama-3.3-70b |
-| 🚀 SambaNova | ✅ | Meta-Llama-3.3-70B-Instruct |
-| ☁️ Cloudflare Workers AI | ✅ | @cf/meta/llama-3.3-70b-instruct-fp8-fast |
-| 🤖 OpenAI | ❌ | gpt-4o-mini |
-| 🔀 OpenRouter | ❌ | llama-3.3-70b-instruct |
-| 🤝 Together AI | ❌ | Llama-3.3-70B-Instruct-Turbo |
-| 🌊 Mistral AI | ❌ | mistral-large-latest |
-| 🔍 DeepSeek | ❌ | deepseek-chat |
-| 𝕏 xAI (Grok) | ❌ | grok-3-mini-fast |
-| 🔧 Custom | — | Any OpenAI-compatible endpoint |
+Built-in providers include Groq, Google Gemini, OpenAI, OpenRouter, Together AI, Mistral, DeepSeek, Hugging Face, xAI, Cerebras, SambaNova, and Cloudflare Workers AI.
 
 ---
 
@@ -302,6 +290,7 @@ POST   /api/watchlist/{extId}/check                         Re-scan and diff for
 POST   /api/watchlist/check-all                             Re-scan every watched extension
 GET    /api/stats                                           Aggregate scan stats
 POST   /api/settings/ai/test                                Test AI provider connection
+POST   /api/settings/ai/models                              Load the provider model catalog
 GET    /api/settings/ai/providers                           List available AI providers
 ```
 

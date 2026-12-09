@@ -1866,26 +1866,22 @@ h1, h2, h3, h4, h5 {
   text-align: center;
   line-height: 1.2;
 }
-.free-badge {
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  font-size: 0.55rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  background: #22c55e;
-  color: #fff;
-  padding: 1px 5px;
-  border-radius: 4px;
-}
-
 /* Form */
 .ai-settings-form {
   padding: 16px 24px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.ai-model-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+.ai-model-message {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 0.78rem;
 }
 .ai-field-label {
   font-size: 0.8rem;

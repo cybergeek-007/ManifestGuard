@@ -68,6 +68,7 @@ class ProductionReadinessTests(unittest.TestCase):
             self.assertEqual(client.post("/api/scans/installed", json={"extensions": [EXTENSION]}).status_code, 401)
             self.assertEqual(client.delete("/api/watchlist/" + EXTENSION["id"]).status_code, 401)
             self.assertEqual(client.get("/api/settings/ai/providers").status_code, 401)
+            self.assertEqual(client.post("/api/settings/ai/models", json={"provider": "groq", "apiKey": "test"}).status_code, 401)
             self.assertEqual(client.get("/api/session", headers=self.headers).json(), {"authenticated": True})
             download = client.get(report, headers={**self.headers, "Origin": ORIGIN})
             self.assertEqual(download.status_code, 200)
