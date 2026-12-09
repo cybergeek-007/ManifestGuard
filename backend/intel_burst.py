@@ -20,13 +20,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from backend.config import data_directory
+
 log = logging.getLogger(__name__)
 
 # ── Constants ──────────────────────────────────────────
 
-ANOMALY_BOOST = 30      # Max anomaly score boost from intel burst findings
+ANOMALY_BOOST = 24      # Max anomaly score boost from intel burst findings
 CACHE_TTL = 86400       # 24 hours
-_CACHE_DIR = Path(__file__).resolve().parent / "data" / "intel_cache"
+_CACHE_DIR = data_directory() / "intel_cache"
 
 # Domains we never check — known safe infrastructure
 _SAFELIST = {
@@ -92,7 +94,7 @@ class IntelBurstReport:
 
 # ── Domain extraction ──────────────────────────────────
 
-def extract_domains_from_code(js_content: str) -> set[str]:
+def extract_domains_from_code(js_content: str, *, include_bare_ips: bool = True) -> set[str]:
     """Extract unique domains from JavaScript source code.
 
     Uses regex to find URLs, bare domains, and IP addresses.
@@ -107,7 +109,8 @@ def extract_domains_from_code(js_content: str) -> set[str]:
             domains.add(host)
 
     # Find IP addresses (non-local) — block ALL private/reserved ranges
-    for match in re.finditer(r'\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b', js_content):
+    bare_ips = re.finditer(r'\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b', js_content) if include_bare_ips else ()
+    for match in bare_ips:
         ip = match.group(1)
         # Block RFC1918, loopback, link-local, CGNAT, multicast, broadcast
         if ip.startswith(("127.", "192.168.", "10.", "0.", "169.254.", "224.", "255.")):
@@ -128,7 +131,7 @@ def extract_domains_from_code(js_content: str) -> set[str]:
         filtered.add(domain)
 
     # Cap at 50 to avoid API abuse
-    return set(list(filtered)[:50])
+    return set(sorted(filtered)[:50])
 
 
 # ── Disk cache ─────────────────────────────────────────
@@ -194,17 +197,17 @@ async def _check_virustotal(domain: str) -> DomainIntelResult | None:
 
             data = resp.json()
             stats = data.get("data", {}).get("attributes", {}).get("last_analysis_stats", {})
-            malicious = stats.get("malicious", 0) + stats.get("suspicious", 0)
+            malicious = stats.get("malicious", 0)
             total = sum(stats.values()) if stats else 1
             confidence = malicious / max(total, 1)
-            is_mal = malicious > 3
+            is_mal = malicious >= 4 and confidence >= 0.10
 
             return DomainIntelResult(
                 domain=domain,
                 source="virustotal",
                 is_malicious=is_mal,
                 confidence=round(confidence, 3),
-                detail=f"VT: {malicious}/{total} engines flagged" if is_mal else f"VT: clean ({malicious}/{total})",
+                detail=f"VT: {malicious}/{total} engines classified the domain as malicious",
                 last_checked=datetime.now(timezone.utc).isoformat(),
             )
     except Exception as e:
@@ -230,16 +233,15 @@ async def _check_alienvault_otx(domain: str) -> DomainIntelResult | None:
 
             data = resp.json()
             pulse_count = data.get("pulse_info", {}).get("count", 0)
-            is_mal = pulse_count > 0
             pulses = data.get("pulse_info", {}).get("pulses", [])
             pulse_names = [p.get("name", "Unknown") for p in pulses[:3]]
 
             return DomainIntelResult(
                 domain=domain,
                 source="alienvault_otx",
-                is_malicious=is_mal,
-                confidence=min(pulse_count / 10, 1.0) if is_mal else 0.0,
-                detail=f"OTX: {pulse_count} pulses — {', '.join(pulse_names)}" if is_mal else "OTX: clean",
+                is_malicious=False,
+                confidence=0.0,
+                detail=f"OTX: mentioned in {pulse_count} pulses — {', '.join(pulse_names)}" if pulse_count else "OTX: no pulse mentions",
                 last_checked=datetime.now(timezone.utc).isoformat(),
             )
     except Exception as e:
@@ -364,11 +366,9 @@ def burst_check_domains_sync(domains: set[str], timeout: float = 2.0) -> IntelBu
 
 
 def compute_anomaly_boost(report: IntelBurstReport) -> int:
-    """Compute anomaly score boost from intel burst results.
-
-    Returns 0 if no malicious domains found.
-    Capped at ANOMALY_BOOST (30).
-    """
-    if report.malicious_count <= 0:
-        return 0
-    return min(report.malicious_count * 15, ANOMALY_BOOST)
+    """Count qualifying domains once. Pulse mentions provide context."""
+    domains = {
+        result.domain for result in report.results
+        if result.is_malicious and result.source in {"virustotal", "urlscan"}
+    }
+    return min(len(domains) * 12, ANOMALY_BOOST)

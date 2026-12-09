@@ -6,17 +6,17 @@ from backend.allowlist import get_all_categories, get_alternatives_for_category,
 from backend.crx_analyzer import _strip_crx_header
 from backend.recommendations import get_recommendations, infer_category
 from backend.reputation import compute_reputation_adjustment
-from backend.scanner import choose_verdict, compute_suspicion_score
+from backend.scanner import choose_verdict, compute_anomaly_score
 
 
 class V3FeaturesTests(unittest.TestCase):
     def test_reputation_adjustment(self) -> None:
         # High reputation should lower the score significantly
-        self.assertEqual(compute_reputation_adjustment(95), 0.60)
-        self.assertEqual(compute_reputation_adjustment(75), 0.75)
+        self.assertEqual(compute_reputation_adjustment(95), 0.50)
+        self.assertEqual(compute_reputation_adjustment(75), 0.60)
         # Mid reputation should have slight/no effect
-        self.assertEqual(compute_reputation_adjustment(65), 0.85)
-        self.assertEqual(compute_reputation_adjustment(45), 1.0)
+        self.assertEqual(compute_reputation_adjustment(65), 0.70)
+        self.assertEqual(compute_reputation_adjustment(45), 0.85)
         # Low reputation should amplify the score
         self.assertEqual(compute_reputation_adjustment(35), 1.10)
         self.assertEqual(compute_reputation_adjustment(10), 1.25)
@@ -49,7 +49,7 @@ class V3FeaturesTests(unittest.TestCase):
 
     def test_scanner_verdict_logic_with_reputation(self) -> None:
         # Test suspicion logic
-        score = compute_suspicion_score(
+        score = compute_anomaly_score(
             signals=[],
             intel_count=0,
             store_status="listed",
@@ -60,7 +60,7 @@ class V3FeaturesTests(unittest.TestCase):
         # It's an ad_blocker, so it gets a pass on webRequest (in logic, broad_host_cookie_combo ignored)
         self.assertEqual(score, 0)
         
-        score_bad = compute_suspicion_score(
+        score_delisted = compute_anomaly_score(
             signals=[],
             intel_count=0,
             store_status="unavailable_or_removed",
@@ -68,28 +68,15 @@ class V3FeaturesTests(unittest.TestCase):
             category="productivity",
             permissions=["webRequest", "webRequestBlocking", "<all_urls>"]
         )
-        # removed from store = high suspicion
-        self.assertGreaterEqual(score_bad, 20)
+        self.assertEqual(score_delisted, 0)
 
     def test_choose_verdict(self) -> None:
-        # Intel match = known_malicious
-        self.assertEqual(choose_verdict("enabled", 0, 0, 1, "listed", "some_id", -1), "known_malicious")
-        
-        # Suspicion > 40 = suspicious
-        self.assertEqual(choose_verdict("enabled", 0, 45, 0, "listed", "some_id", -1), "suspicious")
-        
-        # Suspicion >= 25 and power >= 50 = moderate_risk
-        self.assertEqual(choose_verdict("enabled", 55, 30, 0, "listed", "some_id", -1), "moderate_risk")
-        
-        # Power > 40 = powerful_but_expected
-        self.assertEqual(choose_verdict("enabled", 65, 0, 0, "listed", "some_id", -1), "powerful_but_expected")
-        
-        # Trusted ID override (only works if suspicion < 40)
-        # "cjpalhdlnbpafiamejdnhcphjbkeiagm" is uBlock Origin
-        self.assertEqual(choose_verdict("enabled", 90, 10, 0, "listed", "cjpalhdlnbpafiamejdnhcphjbkeiagm", 95), "trusted")
-        
-        # High reputation (>=80) combined with lower base suspicion (after adjustment) -> powerful_but_expected
-        self.assertEqual(choose_verdict("enabled", 80, 20, 0, "listed", "some_id", 85), "powerful_but_expected")
+        self.assertEqual(choose_verdict(0, 0, 1, "listed")[0], "known_malicious")
+        self.assertEqual(choose_verdict(0, 65, 0, "listed")[0], "suspicious")
+        self.assertEqual(choose_verdict(55, 30, 0, "listed")[0], "moderate_risk")
+        self.assertEqual(choose_verdict(65, 0, 0, "listed")[0], "low_concern")
+        self.assertEqual(choose_verdict(90, 10, 0, "listed", "cjpalhdlnbpafiamejdnhcphjbkeiagm", 95)[0], "trusted")
+        self.assertEqual(choose_verdict(80, 65, 0, "listed", "cjpalhdlnbpafiamejdnhcphjbkeiagm", 95)[0], "suspicious")
 
     def test_crx_header_stripping(self) -> None:
         # Mock ZIP data

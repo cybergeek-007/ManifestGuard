@@ -122,6 +122,7 @@ export interface WatchEntry {
   lastVersion: string | null;
   lastChecked: string | null;
   lastVerdict: string | null;
+  lastCheckStatus?: 'complete' | 'source_unavailable' | null;
   alerts: WatchAlert[];
 }
 
@@ -139,6 +140,7 @@ export interface ExtensionFinding {
   verdict: Verdict;
   subVerdict?: string | null;
   storeStatus: string;
+  analysisCoverage?: 'unknown' | 'metadata_only' | 'source_sampled';
   permissions: string[];
   optionalPermissions: string[];
   hostPermissions: string[];

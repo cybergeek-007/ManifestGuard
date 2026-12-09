@@ -54,8 +54,8 @@ export default function ChatPanel({ scanId, extensionId, extensionName }: ChatPa
 
   return (
     <div className="chat-panel">
-      <h3>Interrogate AI</h3>
-      <p className="muted">Ask questions about {extensionName}'s security.</p>
+      <h3>Ask about the findings</h3>
+      <p className="muted">Ask what {extensionName} can access, what drove its verdict, or what to verify next.</p>
       <div className="chat-messages" ref={scrollRef}>
         {messages.length === 0 ? (
           <div className="muted" style={{ textAlign: 'center', padding: 20 }}>

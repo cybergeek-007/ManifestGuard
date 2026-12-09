@@ -10,6 +10,12 @@ from pathlib import Path
 from backend.models import ExtensionFinding, ScanRecord
 
 
+def _spreadsheet_cell(value: str | int | None) -> str | int | None:
+    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
 def write_csv_report(scan: ScanRecord, destination: Path) -> Path:
     fieldnames = [
         "extension_id",
@@ -21,6 +27,7 @@ def write_csv_report(scan: ScanRecord, destination: Path) -> Path:
         "install_source",
         "verdict",
         "store_status",
+        "analysis_coverage",
         "reach_score",
         "anomaly_score",
         "reputation_score",
@@ -33,25 +40,25 @@ def write_csv_report(scan: ScanRecord, destination: Path) -> Path:
         writer.writeheader()
         for finding in scan.findings:
             for profile in finding.profiles:
-                writer.writerow(
-                    {
-                        "extension_id": finding.id,
-                        "name": finding.name,
-                        "version": finding.version,
-                        "profile": profile.profile_name,
-                        "browser_channel": profile.browser_channel,
-                        "enabled_state": profile.enabled_state,
-                        "install_source": profile.install_source,
-                        "verdict": finding.verdict,
-                        "store_status": finding.store_status,
-                        "reach_score": finding.reach_score,
-                        "anomaly_score": finding.anomaly_score,
-                        "reputation_score": finding.reputation_score,
-                        "category": finding.category,
-                        "permissions": ";".join(finding.permissions),
-                        "host_permissions": ";".join(finding.host_permissions),
-                    }
-                )
+                row = {
+                    "extension_id": finding.id,
+                    "name": finding.name,
+                    "version": finding.version,
+                    "profile": profile.profile_name,
+                    "browser_channel": profile.browser_channel,
+                    "enabled_state": profile.enabled_state,
+                    "install_source": profile.install_source,
+                    "verdict": finding.verdict,
+                    "store_status": finding.store_status,
+                    "analysis_coverage": finding.analysis_coverage,
+                    "reach_score": finding.reach_score,
+                    "anomaly_score": finding.anomaly_score,
+                    "reputation_score": finding.reputation_score,
+                    "category": finding.category,
+                    "permissions": ";".join(finding.permissions),
+                    "host_permissions": ";".join(finding.host_permissions),
+                }
+                writer.writerow({field: _spreadsheet_cell(value) for field, value in row.items()})
     return destination
 
 

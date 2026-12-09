@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from xml.etree import ElementTree
 
 
+_chrome_version = os.getenv("MANIFESTGUARD_CRX_CHROME_VERSION", "145.0.0.0")
+CHROME_UPDATE_VERSION = _chrome_version if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", _chrome_version) else "145.0.0.0"
 UPDATE_ENDPOINT = (
     "https://clients2.google.com/service/update2/crx?"
-    "response=manifest&prodversion=125.0.0.0&acceptformat=crx2,crx3&x=id%3D{extension_id}%26uc"
+    f"response=manifest&prodversion={CHROME_UPDATE_VERSION}&acceptformat=crx2,crx3&x=id%3D"
+    "{extension_id}%26uc"
 )
 
 
@@ -30,7 +36,7 @@ def lookup_store_status(extension_id: str, timeout: float = 4.0) -> StoreLookupR
     context = ssl.create_default_context()
     try:
         with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
-            body = response.read().decode("utf-8", errors="ignore")
+            body = response.read(64 * 1024)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return StoreLookupResult("unavailable_or_removed", "Update manifest returned 404.", url)
@@ -38,11 +44,20 @@ def lookup_store_status(extension_id: str, timeout: float = 4.0) -> StoreLookupR
     except Exception as exc:  # pragma: no cover - network dependent
         return StoreLookupResult("lookup_failed", f"Lookup failed: {exc}", url)
 
-    lowered = body.lower()
-    if "<updatecheck" in lowered or "<app " in lowered:
-        return StoreLookupResult("listed", "Extension update metadata is available.", url)
-    if "error-unknownapplication" in lowered or "unknown application" in lowered:
-        return StoreLookupResult("unavailable_or_removed", "Chrome update service reports the extension as unavailable.", url)
+    try:
+        root = ElementTree.fromstring(body)
+    except ElementTree.ParseError:
+        return StoreLookupResult("lookup_failed", "Invalid Chrome update response.", url)
+
+    for app in root.findall(".//{*}app"):
+        if app.get("appid") != extension_id:
+            continue
+        update = app.find("{*}updatecheck")
+        status = update.get("status") if update is not None else app.get("status")
+        if status in {"ok", "noupdate"}:
+            return StoreLookupResult("listed", "Chrome update service recognizes this extension.", url)
+        if (status or "").lower() == "error-unknownapplication":
+            return StoreLookupResult("unavailable_or_removed", "Chrome update service reports the extension as unavailable.", url)
 
     return StoreLookupResult("lookup_failed", "Unable to determine Chrome Web Store availability.", url)
 

@@ -25,6 +25,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -107,27 +109,30 @@ def _tokenize(source: str) -> list[str]:
     return _TOKEN_RE.findall(source)
 
 
-def _shingles(tokens: list[str], size: int = _SHINGLE_SIZE) -> list[str]:
+def _shingles(tokens: list[str], size: int = _SHINGLE_SIZE) -> Iterator[str]:
     if len(tokens) < size:
-        return [" ".join(tokens)] if tokens else []
-    return [" ".join(tokens[i : i + size]) for i in range(len(tokens) - size + 1)]
+        if tokens:
+            yield " ".join(tokens)
+        return
+    for index in range(len(tokens) - size + 1):
+        yield " ".join(tokens[index : index + size])
 
 
-def _simhash(shingles: list[str]) -> int:
-    """Charikar SimHash over a bag of shingles."""
+def _simhash(shingles: Counter[str]) -> int:
+    """Charikar SimHash, counting each repeated shingle's identical votes once."""
     if not shingles:
         return 0
     vector = [0] * _HASH_BITS
-    for shingle in shingles:
+    for shingle, weight in shingles.items():
         h = int.from_bytes(
             hashlib.blake2b(shingle.encode("utf-8", "ignore"), digest_size=8).digest(),
             "big",
         )
         for bit in range(_HASH_BITS):
             if (h >> bit) & 1:
-                vector[bit] += 1
+                vector[bit] += weight
             else:
-                vector[bit] -= 1
+                vector[bit] -= weight
     result = 0
     for bit in range(_HASH_BITS):
         if vector[bit] > 0:
@@ -154,7 +159,7 @@ def fingerprint_directory(
 
     Returns None if the directory has no analyzable JavaScript.
     """
-    all_shingles: list[str] = []
+    all_shingles: Counter[str] = Counter()
     file_hashes: set[str] = set()
     js_file_count = 0
     total_bytes = 0
@@ -184,7 +189,7 @@ def fingerprint_directory(
         except Exception:
             continue
         tokens = _tokenize(source)
-        all_shingles.extend(_shingles(tokens))
+        all_shingles.update(_shingles(tokens))
 
     if js_file_count == 0:
         return None

@@ -35,6 +35,11 @@
           />
         </label>
 
+        <label class="field">
+          <span class="field-label">Workspace access key for hosted servers</span>
+          <input id="workspace-key" class="field-input" type="password" autocomplete="off" maxlength="256" />
+        </label>
+
         <label class="checkbox">
           <input id="enable-ai" type="checkbox" />
           <span>Enable AI verdict explanation (uses your saved API key)</span>
@@ -66,9 +71,9 @@
     </main>
 
     <footer class="footer">
-      <span>Keys and data never leave your machine unless you point at a remote backend.</span>
+      <span>Scan sends extension metadata to the backend shown above.</span>
     </footer>
 
-    <script src="popup.js"></script>
+    <script type="module" src="popup.js"></script>
   </body>
 </html>

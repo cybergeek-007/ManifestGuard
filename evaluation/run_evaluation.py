@@ -98,12 +98,9 @@ def predict_live(extension_id: str, label: str) -> str | None:
     if not record.findings:
         return None
     finding = record.findings[0]
-    # If CRX could not be downloaded, treat as no-coverage for safe samples,
-    # but a removed-from-store malicious sample is still a valid signal.
-    timeline = " ".join(finding.evidence_timeline).lower()
-    if "crx analysis skipped" in timeline and finding.store_status not in (
-        "unavailable_or_removed",
-    ):
+    # Metadata-only inconclusive scans are abstentions. A decisive intel
+    # verdict still counts because the product can make it without source.
+    if finding.verdict == "unknown":
         return None
     return finding.verdict
 

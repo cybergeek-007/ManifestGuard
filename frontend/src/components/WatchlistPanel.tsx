@@ -7,6 +7,7 @@ import {
   parseExtensionInput,
 } from '../api';
 import type { WatchEntry } from '../types';
+import VerdictBadge from './VerdictBadge';
 
 /**
  * Continuous-monitoring panel. Lets the user watch specific extensions and
@@ -19,6 +20,7 @@ export default function WatchlistPanel() {
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState('');
   const [loaded, setLoaded] = useState(false);
 
   async function refresh() {
@@ -44,8 +46,10 @@ export default function WatchlistPanel() {
     }
     setBusy('add');
     setError(null);
+    setNotice('');
     try {
-      await addToWatchlist(id);
+      const result = await addToWatchlist(id);
+      if (result.status === 'already_watching') setNotice('This extension is already on the watchlist.');
       setInput('');
       await refresh();
     } catch (err) {
@@ -56,10 +60,14 @@ export default function WatchlistPanel() {
   }
 
   async function handleCheck(id: string) {
-    setBusy(id);
+    setBusy(`check:${id}`);
     setError(null);
+    setNotice('');
     try {
-      await checkWatchedExtension(id);
+      const result = await checkWatchedExtension(id);
+      if (result.status === 'source_unavailable') setNotice('Source unavailable. Kept the previous source baseline.');
+      else if (result.status === 'superseded') setNotice('Showing the result of a more recent check.');
+      else setNotice(result.newAlerts.length ? 'New findings added to the watchlist.' : 'Check complete. No new findings.');
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Re-check failed.');
@@ -69,10 +77,14 @@ export default function WatchlistPanel() {
   }
 
   async function handleRemove(id: string) {
-    setBusy(id);
+    setBusy(`remove:${id}`);
+    setError(null);
+    setNotice('');
     try {
       await removeFromWatchlist(id);
       await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not remove the extension.');
     } finally {
       setBusy(null);
     }
@@ -80,79 +92,81 @@ export default function WatchlistPanel() {
 
   return (
     <section className="watchlist-panel" aria-label="Extension watchlist">
-      <div className="watchlist-panel__head">
+      <div className="watchlist__header">
         <div>
-          <h3 className="panel-title">Watchlist</h3>
-          <p className="muted-text">
-            Monitor extensions over time. Re-check to detect risky updates —
-            new permissions, new network domains, or newly introduced obfuscation.
+          <h2 className="watchlist__title">Watchlist</h2>
+          <p className="watchlist__subtitle">
+            Re-check a store extension to compare its version, permissions, and code findings.
           </p>
         </div>
       </div>
 
-      <form className="watchlist-panel__add" onSubmit={handleAdd}>
+      <form className="watchlist__add" onSubmit={handleAdd}>
         <input
-          className="watchlist-input"
+          className="watchlist__input"
           value={input}
           onChange={(e) => setInput(e.target.value)}
           placeholder="Extension ID or Chrome Web Store URL"
+          aria-label="Extension ID or Chrome Web Store URL"
           spellCheck={false}
+          disabled={busy !== null}
         />
-        <button className="btn-primary" type="submit" disabled={busy === 'add'}>
+        <button className="btn-primary" type="submit" disabled={busy !== null || !input.trim()}>
           {busy === 'add' ? 'Adding…' : 'Watch'}
         </button>
       </form>
 
-      {error && <div className="error-banner">{error}</div>}
+      {error && <div className="error-banner" role="alert">{error}</div>}
+      {notice && <p className="watchlist__notice" role="status">{notice}</p>}
 
-      {loaded && entries.length === 0 && (
-        <p className="muted-text">No extensions are being monitored yet.</p>
+      {!loaded && <p className="watchlist__empty" role="status">Loading watchlist…</p>}
+      {loaded && entries.length === 0 && !error && (
+        <p className="watchlist__empty">No extensions are being monitored yet.</p>
       )}
 
-      <ul className="watchlist-list">
+      <ul className="watchlist__list">
         {entries.map((entry) => (
-          <li key={entry.extensionId} className="watchlist-item">
-            <div className="watchlist-item__main">
-              <div className="watchlist-item__name">{entry.name}</div>
-              <div className="watchlist-item__meta">
-                <span className={`verdict-chip verdict-${entry.lastVerdict ?? 'unknown'}`}>
-                  {(entry.lastVerdict ?? 'unknown').replace(/_/g, ' ')}
-                </span>
-                {entry.lastVersion && <span className="muted-text">v{entry.lastVersion}</span>}
-                {entry.lastChecked && (
-                  <span className="muted-text">
-                    checked {new Date(entry.lastChecked).toLocaleDateString()}
-                  </span>
-                )}
+          <li key={entry.extensionId} className="watchlist__item">
+            <div className="watchlist__item-top">
+              <div>
+                <div className="watchlist__name">{entry.name}</div>
+                <div className="watchlist__meta">
+                  <VerdictBadge verdict={entry.lastVerdict ?? 'unknown'} size="sm" />
+                  {entry.lastVersion && entry.lastVersion !== 'unknown' && <span>v{entry.lastVersion}</span>}
+                  {entry.lastChecked && (
+                    <time dateTime={entry.lastChecked}>Checked {new Date(entry.lastChecked).toLocaleDateString()}</time>
+                  )}
+                  {entry.lastCheckStatus === 'source_unavailable' && <span>Source unavailable on last check</span>}
+                </div>
               </div>
-              {entry.alerts.length > 0 && (
-                <ul className="watchlist-alerts">
-                  {entry.alerts.slice(-4).reverse().map((a, i) => (
-                    <li key={i} className={`watchlist-alert sev-${a.severity}`}>
-                      <span className="watchlist-alert__type">{a.type.replace(/_/g, ' ')}</span>
-                      <span>{a.message}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
+              <div className="watchlist__actions">
+                <button
+                  className="btn-ghost"
+                  onClick={() => void handleCheck(entry.extensionId)}
+                  disabled={busy !== null}
+                >
+                  {busy === `check:${entry.extensionId}` ? 'Checking…' : 'Re-check'}
+                </button>
+                <button
+                  className="btn-ghost"
+                  onClick={() => void handleRemove(entry.extensionId)}
+                  disabled={busy !== null}
+                  aria-label={`Stop watching ${entry.name}`}
+                >
+                  {busy === `remove:${entry.extensionId}` ? 'Removing…' : 'Remove'}
+                </button>
+              </div>
             </div>
-            <div className="watchlist-item__actions">
-              <button
-                className="btn-ghost"
-                onClick={() => void handleCheck(entry.extensionId)}
-                disabled={busy === entry.extensionId}
-              >
-                {busy === entry.extensionId ? 'Checking…' : 'Re-check'}
-              </button>
-              <button
-                className="btn-ghost btn-ghost--danger"
-                onClick={() => void handleRemove(entry.extensionId)}
-                disabled={busy === entry.extensionId}
-                aria-label={`Stop watching ${entry.name}`}
-              >
-                Remove
-              </button>
-            </div>
+            {entry.alerts.length > 0 && (
+              <ul className="watchlist__alerts">
+                {entry.alerts.slice(0, 4).map(alert => (
+                  <li key={`${alert.at}:${alert.type}`} className={`watchlist__alert watchlist__alert--${alert.severity}`}>
+                    <span>{alert.message}</span>
+                    <time className="watchlist__alert-time" dateTime={alert.at}>{new Date(alert.at).toLocaleDateString()}</time>
+                  </li>
+                ))}
+              </ul>
+            )}
           </li>
         ))}
       </ul>

@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { request } from '../transport';
 
 // ── Types ────────────────────────────────────────────────────
 export interface AIConfig {
@@ -167,10 +168,10 @@ export default function AISettings({ isOpen, onClose }: Props) {
   function handleSave() {
     const config: AIConfig = {
       provider: selectedProvider,
-      apiKey,
-      model: selectedProvider === 'custom' ? customModel : model,
-      baseUrl,
-      accountId: provider.needsAccountId ? accountId : undefined,
+      apiKey: apiKey.trim(),
+      model: (selectedProvider === 'custom' ? customModel : model).trim(),
+      baseUrl: baseUrl.trim(),
+      accountId: provider.needsAccountId ? accountId.trim() : undefined,
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
     setSaved(true);
@@ -192,22 +193,20 @@ export default function AISettings({ isOpen, onClose }: Props) {
     setTesting(true);
     setTestResult(null);
     try {
-      const API_BASE = import.meta.env.VITE_MANIFESTGUARD_API_URL ?? 'http://127.0.0.1:8000/api';
-      const res = await fetch(`${API_BASE}/settings/ai/test`, {
+      const data = await request<{success: boolean; message: string}>('/settings/ai/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           provider: selectedProvider,
-          apiKey,
-          model: selectedProvider === 'custom' ? customModel : model,
-          baseUrl,
-          accountId,
+          apiKey: apiKey.trim(),
+          model: (selectedProvider === 'custom' ? customModel : model).trim(),
+          baseUrl: baseUrl.trim(),
+          accountId: accountId.trim(),
         }),
       });
-      const data = await res.json();
       setTestResult(data);
-    } catch {
-      setTestResult({ success: false, message: 'Could not reach the backend server.' });
+    } catch (error) {
+      setTestResult({ success: false, message: error instanceof Error ? error.message : 'Could not reach the backend server.' });
     } finally {
       setTesting(false);
     }
@@ -222,7 +221,7 @@ export default function AISettings({ isOpen, onClose }: Props) {
 
   return (
     <div className="ai-settings-overlay" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="ai-settings-modal" role="dialog" aria-label="AI Provider Settings">
+      <div className="ai-settings-modal" role="dialog" aria-modal="true" aria-label="AI Provider Settings">
         {/* Header */}
         <div className="ai-settings-header">
           <div>
@@ -287,21 +286,25 @@ export default function AISettings({ isOpen, onClose }: Props) {
           {/* Model Selection */}
           {selectedProvider !== 'custom' ? (
             <>
-              <label className="ai-field-label">Model</label>
-              <select
+              <label className="ai-field-label" htmlFor="ai-provider-model">Model</label>
+              <input
+                id="ai-provider-model"
                 value={model}
-                onChange={e => { setModel(e.target.value); setSaved(false); }}
-                className="ai-input ai-select"
-              >
+                list="ai-provider-models"
+                onChange={e => { setModel(e.target.value); setSaved(false); setTestResult(null); }}
+                className="ai-input"
+              />
+              <datalist id="ai-provider-models">
                 {provider.models.map(m => (
-                  <option key={m} value={m}>{m}</option>
+                  <option key={m} value={m} />
                 ))}
-              </select>
+              </datalist>
             </>
           ) : (
             <>
-              <label className="ai-field-label">Base URL (OpenAI-compatible endpoint)</label>
+              <label className="ai-field-label" htmlFor="ai-provider-base">Backend-approved base URL</label>
               <input
+                id="ai-provider-base"
                 type="url"
                 value={baseUrl}
                 onChange={e => { setBaseUrl(e.target.value); setSaved(false); }}
@@ -346,7 +349,7 @@ export default function AISettings({ isOpen, onClose }: Props) {
           <button
             className="ai-btn ai-btn-test"
             onClick={handleTest}
-            disabled={!apiKey || testing}
+            disabled={!apiKey.trim() || testing}
           >
             {testing ? (
               <><span className="ai-spinner" /> Testing...</>
@@ -361,7 +364,7 @@ export default function AISettings({ isOpen, onClose }: Props) {
             <button
               className="ai-btn ai-btn-save"
               onClick={handleSave}
-              disabled={!apiKey}
+              disabled={!apiKey.trim()}
             >
               {saved ? '✓ Saved' : 'Save'}
             </button>

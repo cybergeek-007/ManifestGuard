@@ -1,47 +1,13 @@
-# ManifestGuard Companion (Chrome Extension)
+# ManifestGuard Companion
 
-An MV3 browser extension that audits **every other extension installed in your
-browser** with one click. It is the ironic, end-to-end front door to
-ManifestGuard: *an extension that audits your extensions.*
+Use the companion to audit extensions installed in the current Chrome profile.
 
-## What it does
+1. Open `chrome://extensions` and enable **Developer mode**.
+2. Choose **Load unpacked** and select the folder that contains `manifest.json`. If you downloaded the full repository ZIP, open its extracted project folder and select the `extension/` subfolder.
+3. On the dashboard, choose **Scan installed extensions** and **Share inventory and scan**.
 
-1. Enumerates installed extensions using the `chrome.management` API.
-2. Collects your active tab URLs (used only for AI attack-simulation context).
-3. Sends the metadata to your ManifestGuard backend (`POST /api/scans/online`),
-   which downloads each extension's source (CRX) and runs the full detection
-   pipeline: reach vs. anomaly scoring, reputation, collusion graph, live threat
-   intel, and repackaged-clone detection.
-4. Deep-links you into the ManifestGuard dashboard at `/?scan=<scanId>` for the
-   full report.
+Chrome's management permission supplies names, IDs, versions, enabled state, and permissions. The scan server receives that inventory and samples available Chrome Web Store packages. Hosted report links require a workspace key. Unpacked extensions and versions without matching store packages receive metadata-only findings.
 
-## Privacy
+For the toolbar workflow, open the companion, check the backend URL, and enter the workspace key if the server requires it. Choose **Audit my extensions**. The default backend is `http://localhost:8000`. The production API at `https://manifestguard-backend.onrender.com` opens the Vercel dashboard. Additional HTTPS backend hosts require permission when first used.
 
-- No data is sent anywhere except the backend URL **you** configure.
-- BYOK AI keys are handled by the backend and never stored by this extension.
-- Default backend is `http://localhost:8000` for fully local use.
-
-## Load it (unpacked)
-
-1. Start the ManifestGuard backend and frontend (see the repo root README).
-2. Open `chrome://extensions`.
-3. Toggle **Developer mode** (top right).
-4. Click **Load unpacked** and select this `extension/` folder.
-5. Pin **ManifestGuard Companion** and click it → **Audit my extensions**.
-
-## Configuration
-
-- **Backend URL** — where your ManifestGuard API is running. When set to a
-  `:8000` origin, the popup opens the dashboard on `:5173` (Vite dev server);
-  for a deployed instance it uses the same origin.
-- **Enable AI verdict explanation** — opt-in; uses the API key configured in
-  your backend.
-
-## Files
-
-| File | Purpose |
-| --- | --- |
-| `manifest.json` | MV3 manifest, permissions (`management`, `tabs`, `storage`) |
-| `popup.html/.css/.js` | The one-click audit UI |
-| `background.js` | Badges a `!` hint when your extension set changes |
-| `icons/` | Toolbar/store icons |
+The dashboard bridge supports `https://manifest-guard.vercel.app`, `https://manifestguard.onrender.com`, and local dashboards on `localhost` or `127.0.0.1` at ports 5173 and 5181. For a custom deployment, add its frontend origin in `manifest.json`, `background.js`, and the API's `ALLOWED_ORIGINS`. Set `VITE_MANIFESTGUARD_COMPANION_ID` at frontend build time if the extension ID changes.

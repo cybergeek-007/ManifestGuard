@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from backend.config import data_directory
 from backend.models import DeltaResult
 
 log = logging.getLogger(__name__)
@@ -44,8 +45,8 @@ class DeltaCache:
     Thread-safe via a threading.Lock around all SQLite operations.
     """
 
-    def __init__(self, db_path: str = "backend/data/delta_cache.db") -> None:
-        self._db_path = db_path
+    def __init__(self, db_path: str | None = None) -> None:
+        self._db_path = db_path or str(data_directory() / "delta_cache.db")
         self._lock = threading.Lock()
         self._init_db()
 

@@ -17,6 +17,7 @@ function safeLinkUrl(url: string | undefined): string {
 interface ExtensionDetailProps {
   extension: ExtensionFinding;
   scanId: string;
+  aiRequested: boolean;
   onClose: () => void;
 }
 
@@ -105,11 +106,12 @@ function aiSectionTone(title: string): string {
 }
 
 const VERDICT_EXPLANATIONS: Record<string, string> = {
-  trusted: 'This extension has been verified as safe with no suspicious behavior detected. It follows best practices and has a strong reputation.',
-  low_concern: 'Minor findings detected but overall risk is low. The extension behaves normally. Monitor for changes in future updates.',
-  moderate_risk: 'Several concerning signals found. Review the permissions and behavioral analysis carefully before keeping this extension.',
+  trusted: 'The source review found little anomalous behavior and the listing has established trust signals.',
+  low_concern: 'The available evidence shows little anomalous behavior. Review the access this extension requests.',
+  moderate_risk: 'The evidence warrants review. Open Signals to see what contributed to the verdict.',
   suspicious: 'Significant risk indicators detected. This extension shows patterns commonly associated with malicious software. Consider disabling or removing.',
   known_malicious: 'This extension has been flagged as malicious by threat intelligence sources. Remove it immediately to protect your data.',
+  unknown: 'There was too little evidence to assess behavior. Review the permissions and source coverage.',
 };
 
 function verdictExplanationLevel(verdict: string): string {
@@ -121,7 +123,7 @@ function verdictExplanationLevel(verdict: string): string {
 
 type Tab = 'overview' | 'signals' | 'intel' | 'ai' | 'actions';
 
-export default function ExtensionDetail({ extension, scanId, onClose }: ExtensionDetailProps) {
+export default function ExtensionDetail({ extension, scanId, aiRequested, onClose }: ExtensionDetailProps) {
   const [activeTab, setActiveTab] = useState<Tab>('overview');
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const ext = extension;
@@ -146,7 +148,7 @@ export default function ExtensionDetail({ extension, scanId, onClose }: Extensio
           </div>
           <div>
             <div className="detail-title">{ext.name}</div>
-            <div className="detail-version">v{ext.version} · {ext.id.slice(0, 12)}…</div>
+            <div className="detail-version">{ext.version === 'unknown' ? 'Version unavailable' : `v${ext.version}`} · {ext.id.slice(0, 12)}…</div>
           </div>
         </div>
         <VerdictBadge verdict={ext.verdict} size="lg" />
@@ -160,10 +162,12 @@ export default function ExtensionDetail({ extension, scanId, onClose }: Extensio
       {/* Scrollable body */}
       <div className="detail-panel-scroll">
         <div className="detail-body">
-        <RiskGauge score={ext.anomalyScore} />
+          {ext.verdict !== 'unknown' && <RiskGauge score={ext.anomalyScore} />}
 
           <div className={`verdict-explanation ${verdictExplanationLevel(ext.verdict)}`}>
-            <p><strong>What This Means: </strong>{VERDICT_EXPLANATIONS[ext.verdict] || 'Analysis complete.'}</p>
+            <p>{VERDICT_EXPLANATIONS[ext.verdict] || 'Analysis complete.'}</p>
+            {ext.analysisCoverage === 'metadata_only' && <span className="audit-coverage">Metadata only</span>}
+            {ext.analysisCoverage === 'source_sampled' && <span className="audit-coverage">Source sampled</span>}
           </div>
 
           <div className="tabs" role="tablist">
@@ -237,7 +241,9 @@ export default function ExtensionDetail({ extension, scanId, onClose }: Extensio
                 </div>
                 <div className="detail-row">
                   <span className="detail-row-label">Anomaly score</span>
-                  <span className={`detail-row-value ${scoreTone(ext.anomalyScore)}`}>{ext.anomalyScore}</span>
+                  <span className={`detail-row-value ${ext.verdict === 'unknown' ? '' : scoreTone(ext.anomalyScore)}`}>
+                    {ext.verdict === 'unknown' ? 'Insufficient evidence' : ext.anomalyScore}
+                  </span>
                 </div>
                 <div className="detail-row">
                   <span className="detail-row-label">Store status</span>
@@ -428,8 +434,10 @@ export default function ExtensionDetail({ extension, scanId, onClose }: Extensio
                   <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" style={{ opacity: 0.35 }}>
                     <path d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"/>
                   </svg>
-                  <span>AI summary not generated for this scan.</span>
-                  <span style={{ fontSize: '0.8rem' }}>Enable AI analysis before scanning, or ensure a valid API key is set.</span>
+                  <span>{aiRequested ? 'The AI provider did not return a summary.' : 'This scan ran with AI explanations off.'}</span>
+                  <span style={{ fontSize: '0.8rem' }}>
+                    {aiRequested ? 'Test your provider in API settings, then rerun the scan.' : 'Ask about these findings below or enable AI explanations on your next scan.'}
+                  </span>
                 </div>
               )}
             </div>
@@ -457,7 +465,7 @@ export default function ExtensionDetail({ extension, scanId, onClose }: Extensio
             )}
 
             <div style={{ marginTop: 16 }}>
-              <ChatPanel scanId={scanId} extensionId={ext.id} extensionName={ext.name} />
+              <ChatPanel key={`${scanId}/${ext.id}`} scanId={scanId} extensionId={ext.id} extensionName={ext.name} />
             </div>
           </div>
         )}

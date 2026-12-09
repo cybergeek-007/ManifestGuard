@@ -2,12 +2,30 @@ services:
   - type: web
     name: manifestguard-backend
     runtime: python
-    buildCommand: pip install -r requirements.txt
+    plan: starter
+    numInstances: 1
+    disk:
+      name: manifestguard-data
+      mountPath: /var/data/manifestguard
+      sizeGB: 10
+    buildCommand: pip install -r requirements-production.txt
     startCommand: python -m backend.serve --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
     envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.14"
+      - key: MANIFESTGUARD_MODE
+        value: production
+      - key: MANIFESTGUARD_ACCESS_TOKEN
+        sync: false
+      - key: MANIFESTGUARD_DATA_DIR
+        value: /var/data/manifestguard
+      - key: MANIFESTGUARD_RETENTION_DAYS
+        value: "30"
       - key: ALLOWED_ORIGINS
-        value: https://manifest-guard.vercel.app,https://manifestguard-backend.onrender.com,https://manifestguard.onrender.com,chrome-extension://nmlkkglnnkgigimofnhmbdnpmnimldif
+        value: https://manifest-guard.vercel.app,https://manifestguard.onrender.com
+      - key: MANIFESTGUARD_ENABLE_LOCAL_SCAN
+        value: "0"
       - key: GROQ_API_KEY
         sync: false
       - key: VIRUSTOTAL_API_KEY

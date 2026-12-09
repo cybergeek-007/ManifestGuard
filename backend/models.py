@@ -218,6 +218,8 @@ class ExtensionFinding:
     deobfuscated_payload: str | None = None
     # v5 field: repackaged-clone detection matches
     clone_matches: list[dict[str, Any]] = field(default_factory=list)
+    analysis_coverage: str = "unknown"
+    referenced_domains: list[str] = field(default_factory=list)
 
     def to_inventory_dict(self) -> dict[str, Any]:
         return {
@@ -232,6 +234,7 @@ class ExtensionFinding:
             "verdict": self.verdict,
             "subVerdict": self.sub_verdict,
             "storeStatus": self.store_status,
+            "analysisCoverage": self.analysis_coverage,
             "permissions": self.permissions,
             "hostPermissions": self.host_permissions,
             "suspiciousSignals": [signal.to_dict() for signal in self.suspicious_signals],
@@ -260,6 +263,7 @@ class ExtensionFinding:
                 "optionalHostPermissions": self.optional_host_permissions,
                 "contentScriptMatches": self.content_script_matches,
                 "evidenceTimeline": self.evidence_timeline,
+                "referencedDomains": self.referenced_domains,
                 "packageRoot": self.package_root,
                 "homepageUrl": self.homepage_url,
                 "author": self.author,
@@ -304,6 +308,8 @@ class ExtensionFinding:
             anomaly_score=anomaly,
             verdict=str(payload.get("verdict", "unknown")),
             store_status=str(payload.get("storeStatus", payload.get("store_status", "unknown"))),
+            analysis_coverage=payload.get("analysisCoverage", "unknown"),
+            referenced_domains=list(payload.get("referencedDomains", [])),
             suspicious_signals=[SuspiciousSignal.from_dict(item) for item in payload.get("suspiciousSignals", payload.get("suspicious_signals", []))],
             intel_matches=[IntelMatch.from_dict(item) for item in payload.get("intelMatches", payload.get("intel_matches", []))],
             ai_summary=payload.get("aiSummary", payload.get("ai_summary")),

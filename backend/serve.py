@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import site
 import sys
@@ -40,7 +41,15 @@ def main() -> None:
     from backend.main import app
 
     args = parse_args()
-    uvicorn.run(app, host=args.host, port=args.port, reload=args.reload)
+    if args.host not in {"127.0.0.1", "::1", "localhost"} and not app.state.settings.access_token:
+        raise SystemExit("Configure MANIFESTGUARD_ACCESS_TOKEN before binding to a non-loopback address.")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    uvicorn.run(
+        "backend.main:app" if args.reload else app,
+        host=args.host, port=args.port, reload=args.reload,
+        workers=1, limit_concurrency=64, timeout_graceful_shutdown=15, access_log=False,
+    )
 
 
 if __name__ == "__main__":

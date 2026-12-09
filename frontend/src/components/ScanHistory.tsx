@@ -39,7 +39,7 @@ export default function ScanHistory({ scans, activeScanId, onSelectScan }: ScanH
           <circle cx="12" cy="12" r="10" />
           <polyline points="12 6 12 12 16 14" />
         </svg>
-        History ({scans.length})
+        <span className="header-action-label">History ({scans.length})</span>
       </button>
       {open && (
         <div className="scan-history-dropdown">

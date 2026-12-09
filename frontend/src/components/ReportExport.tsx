@@ -1,4 +1,5 @@
-import { reportUrl } from '../api';
+import { useState } from 'react';
+import { downloadReport } from '../api';
 
 interface ReportExportProps {
   scanId: string;
@@ -12,15 +13,38 @@ const FORMATS = [
 ];
 
 export default function ReportExport({ scanId }: ReportExportProps) {
+  const [format, setFormat] = useState<string | null>(null);
+  const [error, setError] = useState('');
+
+  async function save(selected: typeof FORMATS[number]['key']) {
+    setFormat(selected);
+    setError('');
+    try {
+      const blob = await downloadReport(scanId, selected);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${scanId}.${selected}`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 30000);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Could not download the report.');
+    } finally {
+      setFormat(null);
+    }
+  }
+
   return (
     <div className="report-actions">
       {FORMATS.map(fmt => (
-        <a
+        <button
           key={fmt.key}
           className="report-btn"
-          href={reportUrl(scanId, fmt.key)}
-          target="_blank"
-          rel="noreferrer"
+          type="button"
+          onClick={() => void save(fmt.key)}
+          disabled={format !== null}
           title={fmt.tooltip}
           aria-label={fmt.tooltip}
         >
@@ -29,9 +53,10 @@ export default function ReportExport({ scanId }: ReportExportProps) {
             <polyline points="7 10 12 15 17 10" />
             <line x1="12" y1="15" x2="12" y2="3" />
           </svg>
-          {fmt.label}
-        </a>
+          {format === fmt.key ? 'Downloading…' : fmt.label}
+        </button>
       ))}
+      {error && <p className="error-banner" role="alert">{error}</p>}
     </div>
   );
 }

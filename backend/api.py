@@ -1,17 +1,18 @@
-"""ManifestGuard v4 — API Routes.
-
-Online-only. Local scan (POST /api/scans) and CSV import removed.
-Deep scan is always on — the enableDeepScan option is accepted but ignored.
-"""
+"""Routes for scans, reports, watchlist checks, and AI settings."""
 from __future__ import annotations
 
+import os
 import re
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, field_validator
 
-from backend.service import service
+from backend.service import ScanService
 
 _EXT_ID_RE = re.compile(r"^[a-p]{32}$")
 _SCAN_ID_RE = re.compile(r"^[a-f0-9]{12,32}$")
@@ -20,77 +21,111 @@ _VALID_FORMATS = frozenset({"csv", "json", "html", "pdf"})
 router = APIRouter(prefix="/api", tags=["manifestguard"])
 
 
+def get_scan_service(request: Request) -> ScanService:
+    return request.app.state.scan_service
+
+
+WorkspaceService = Annotated[ScanService, Depends(get_scan_service)]
+
+
 class OnlineExtensionData(BaseModel):
     id: str
-    name: str = "Unknown"
-    version: str = ""
-    description: str = ""
-    permissions: list[str] = Field(default_factory=list)
-    hostPermissions: list[str] = Field(default_factory=list)
+    name: str = Field(default="Unknown", max_length=512)
+    version: str = Field(default="", max_length=64)
+    description: str = Field(default="", max_length=4096)
+    permissions: list[Annotated[str, Field(max_length=2048)]] = Field(default_factory=list, max_length=2000)
+    hostPermissions: list[Annotated[str, Field(max_length=2048)]] = Field(default_factory=list, max_length=2000)
     enabled: bool = True
-    installType: str = "normal"
-    homepageUrl: str = ""
-    updateUrl: str = ""
+    installType: str = Field(default="normal", max_length=32)
+    homepageUrl: str = Field(default="", max_length=2048)
 
     @field_validator("id")
     @classmethod
     def validate_extension_id(cls, v: str) -> str:
-        if not _EXT_ID_RE.match(v):
+        if not _EXT_ID_RE.fullmatch(v):
             raise ValueError(f"Invalid extension ID format: must be 32 lowercase a-p chars")
         return v
 
 
 class OnlineScanRequest(BaseModel):
     extensions: list[OnlineExtensionData]
-    activeUrls: list[str] = Field(default_factory=list)
     enableAi: bool = False
     enableDeepScan: bool = True  # v4: always on, kept for backward compat
 
     @field_validator("extensions")
     @classmethod
-    def validate_extension_count(cls, v: list) -> list:
+    def validate_extension_count(cls, v: list[OnlineExtensionData]) -> list[OnlineExtensionData]:
         if len(v) > 100:
             raise ValueError("Too many extensions (max 100)")
         if len(v) == 0:
             raise ValueError("At least one extension is required")
+        if len({extension.id for extension in v}) != len(v):
+            raise ValueError("Extension IDs must be unique")
         return v
 
 
 @router.get("/health")
-def healthcheck() -> dict[str, str]:
+def healthcheck(request: Request) -> dict[str, str]:
+    queue = request.app.state.installed_queue
+    if not queue.ready:
+        raise HTTPException(status_code=503, detail="Scan worker is unavailable.")
+    try:
+        queue.database.ready()
+    except Exception as error:
+        raise HTTPException(status_code=503, detail="Scan storage is unavailable.") from error
     return {"status": "ok", "version": "4.0.0"}
 
 
+@router.get("/session")
+def get_session(request: Request) -> dict[str, bool]:
+    return {"authenticated": bool(request.app.state.settings.access_token)}
+
+
 @router.post("/scans/online")
-def create_online_scan(payload: OnlineScanRequest, request: Request) -> dict:
+def create_online_scan(payload: OnlineScanRequest, request: Request, service: WorkspaceService) -> dict:
     """Accept extension metadata from companion browser extension.
 
     Downloads CRX from Google servers for deep source code analysis.
     Runs collusion graph, intel burst, and delta cache analysis.
     Deep scan is always enabled in v4.
     """
-    extensions_data = [
-        {
-            "id": ext.id,
-            "name": ext.name,
-            "version": ext.version,
-            "description": ext.description,
-            "permissions": ext.permissions,
-            "hostPermissions": ext.hostPermissions,
-            "enabled": ext.enabled,
-            "installType": ext.installType,
-            "homepageUrl": ext.homepageUrl,
-        }
-        for ext in payload.extensions
-    ]
-    ai_config = _extract_ai_config(request)
     scan = service.create_online_scan(
-        extensions_data,
-        active_urls=payload.activeUrls,
+        [ext.model_dump() for ext in payload.extensions],
         enable_ai=payload.enableAi,
-        ai_config=ai_config,
+        ai_config=_extract_ai_config(request) if payload.enableAi else None,
+        source="browser_inventory",
     )
     return scan.to_summary_dict()
+
+
+@router.post("/scans/installed", status_code=202)
+def start_installed_scan(payload: OnlineScanRequest, request: Request) -> dict:
+    queue = request.app.state.installed_queue
+    if not queue.ready:
+        raise HTTPException(status_code=503, detail="Scan worker is unavailable.", headers={"Retry-After": "5"})
+    scan_id = queue.submit(
+        [ext.model_dump() for ext in payload.extensions],
+        payload.enableAi,
+        _extract_ai_config(request) if payload.enableAi else None,
+    )
+    if scan_id is None:
+        raise HTTPException(status_code=429, detail="The scan queue is full. Try again later.", headers={"Retry-After": "15"})
+    return {"scanId": scan_id, "status": "queued", "processed": 0, "total": len(payload.extensions)}
+
+
+@router.get("/scans/installed/{scan_id}")
+def installed_scan_status(scan_id: str, request: Request) -> dict:
+    if not _SCAN_ID_RE.fullmatch(scan_id):
+        raise HTTPException(status_code=404, detail="This scan is no longer available.")
+    queue = request.app.state.installed_queue
+    status = queue.database.installed_job_status(scan_id)
+    if status is not None:
+        return status
+    scan = queue.service.get_scan(scan_id)
+    if scan is None or scan.source != "browser_inventory":
+        raise HTTPException(status_code=404, detail="This scan is no longer available.")
+    total = len(scan.findings)
+    return {"scanId": scan_id, "status": "completed", "processed": total, "total": total}
 
 
 class SingleScanRequest(BaseModel):
@@ -100,14 +135,14 @@ class SingleScanRequest(BaseModel):
     @field_validator("extensionId")
     @classmethod
     def validate_extension_id(cls, v: str) -> str:
-        if not _EXT_ID_RE.match(v):
+        if not _EXT_ID_RE.fullmatch(v):
             raise ValueError("Invalid extension ID format: must be 32 lowercase a-p chars")
         return v
 
 
 @router.post("/scans/single")
-def create_single_scan(req: SingleScanRequest, request: Request):
-    ai_config = _extract_ai_config(request)
+def create_single_scan(req: SingleScanRequest, request: Request, service: WorkspaceService):
+    ai_config = _extract_ai_config(request) if req.enableAi else None
     result = service.create_single_extension_scan(req.extensionId, req.enableAi, ai_config=ai_config)
     if "error" in result:
         raise HTTPException(status_code=400, detail=result["error"])
@@ -119,24 +154,34 @@ class LocalScanRequest(BaseModel):
 
 
 @router.post("/scans/local")
-def create_local_scan(req: LocalScanRequest, request: Request):
+def create_local_scan(req: LocalScanRequest, request: Request, service: WorkspaceService):
+    if (
+        request.app.state.settings.production
+        or os.getenv("MANIFESTGUARD_ENABLE_LOCAL_SCAN") != "1"
+        or request.client is None
+        or request.client.host not in {"127.0.0.1", "::1"}
+        or request.url.hostname not in {"localhost", "127.0.0.1", "::1"}
+    ):
+        raise HTTPException(status_code=403, detail="Local disk scanning requires a local backend with file scanning enabled.")
     try:
         ai_config = _extract_ai_config(request)
         result = service.create_local_scan(req.enableAi, ai_config=ai_config)
         return result.to_summary_dict()
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="The backend account cannot read its Chrome extension directory.")
 
 
 
 @router.get("/scans")
-def list_scans() -> list[dict]:
-    return [scan.to_summary_dict() for scan in service.list_scans()]
+def list_scans(service: WorkspaceService, limit: int = Query(default=50, ge=1, le=100)) -> list[dict]:
+    return service.list_scan_summaries("store_scan", limit)
 
 
 @router.get("/scans/{scan_id}")
-def get_scan(scan_id: str) -> dict:
-    if not _SCAN_ID_RE.match(scan_id):
+def get_scan(scan_id: str, service: WorkspaceService) -> dict:
+    if not _SCAN_ID_RE.fullmatch(scan_id):
         raise HTTPException(status_code=400, detail="Invalid scan ID format")
     scan = service.get_scan(scan_id)
     if not scan:
@@ -145,8 +190,8 @@ def get_scan(scan_id: str) -> dict:
 
 
 @router.get("/scans/{scan_id}/extensions")
-def get_scan_extensions(scan_id: str) -> list[dict]:
-    if not _SCAN_ID_RE.match(scan_id):
+def get_scan_extensions(scan_id: str, service: WorkspaceService) -> list[dict]:
+    if not _SCAN_ID_RE.fullmatch(scan_id):
         raise HTTPException(status_code=400, detail="Invalid scan ID format")
     scan = service.get_scan(scan_id)
     if not scan:
@@ -155,8 +200,8 @@ def get_scan_extensions(scan_id: str) -> list[dict]:
 
 
 @router.get("/scans/{scan_id}/extensions/{extension_id}")
-def get_extension(scan_id: str, extension_id: str) -> dict:
-    if not _SCAN_ID_RE.match(scan_id):
+def get_extension(scan_id: str, extension_id: str, service: WorkspaceService) -> dict:
+    if not _SCAN_ID_RE.fullmatch(scan_id):
         raise HTTPException(status_code=400, detail="Invalid scan ID format")
     finding = service.get_extension(scan_id, extension_id)
     if not finding:
@@ -169,8 +214,10 @@ class ChatPayload(BaseModel):
 
 
 @router.post("/scans/{scan_id}/extensions/{extension_id}/chat")
-async def chat_with_extension_ai(scan_id: str, extension_id: str, payload: ChatPayload, request: Request) -> dict:
-    if not _SCAN_ID_RE.match(scan_id):
+async def chat_with_extension_ai(
+    scan_id: str, extension_id: str, payload: ChatPayload, request: Request, service: WorkspaceService,
+) -> dict:
+    if not _SCAN_ID_RE.fullmatch(scan_id):
         raise HTTPException(status_code=400, detail="Invalid scan ID format")
     finding = service.get_extension(scan_id, extension_id)
     if not finding:
@@ -184,9 +231,9 @@ async def chat_with_extension_ai(scan_id: str, extension_id: str, payload: ChatP
 
 
 @router.get("/scans/{scan_id}/extensions/{extension_id}/recommendations")
-def get_recommendations(scan_id: str, extension_id: str) -> list[dict]:
+def get_recommendations(scan_id: str, extension_id: str, service: WorkspaceService) -> list[dict]:
     """Get safe alternative recommendations for a flagged extension."""
-    if not _SCAN_ID_RE.match(scan_id):
+    if not _SCAN_ID_RE.fullmatch(scan_id):
         raise HTTPException(status_code=400, detail="Invalid scan ID format")
     finding = service.get_extension(scan_id, extension_id)
     if not finding:
@@ -197,19 +244,20 @@ def get_recommendations(scan_id: str, extension_id: str) -> list[dict]:
 
 
 @router.get("/scans/{scan_id}/reports/{format_name}")
-def get_report(scan_id: str, format_name: str) -> FileResponse:
-    if not _SCAN_ID_RE.match(scan_id):
+def get_report(scan_id: str, format_name: str, service: WorkspaceService) -> FileResponse:
+    if not _SCAN_ID_RE.fullmatch(scan_id):
         raise HTTPException(status_code=400, detail="Invalid scan ID format")
     if format_name not in _VALID_FORMATS:
         raise HTTPException(status_code=400, detail=f"Invalid format. Must be one of: {', '.join(_VALID_FORMATS)}")
 
+    scratch = TemporaryDirectory(prefix="manifestguard-export-")
     try:
-        report = service.export_report(scan_id, format_name)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    if not report:
-        raise HTTPException(status_code=404, detail="Scan not found")
+        report = service.export_report(scan_id, format_name, Path(scratch.name))
+        if not report:
+            raise HTTPException(status_code=404, detail="Scan not found")
+    except Exception:
+        scratch.cleanup()
+        raise
 
     media_types = {
         "csv": "text/csv",
@@ -221,6 +269,7 @@ def get_report(scan_id: str, format_name: str) -> FileResponse:
         report,
         media_type=media_types.get(format_name, "application/octet-stream"),
         filename=report.name,
+        background=BackgroundTask(scratch.cleanup),
     )
 
 
@@ -233,18 +282,18 @@ class WatchlistAddRequest(BaseModel):
     @field_validator("extensionId")
     @classmethod
     def validate_extension_id(cls, v: str) -> str:
-        if not _EXT_ID_RE.match(v):
+        if not _EXT_ID_RE.fullmatch(v):
             raise ValueError("Invalid extension ID format: must be 32 lowercase a-p chars")
         return v
 
 
 @router.get("/watchlist")
-def list_watchlist() -> list[dict]:
+def list_watchlist(service: WorkspaceService) -> list[dict]:
     return service.watchlist_all()
 
 
 @router.post("/watchlist")
-def add_to_watchlist(req: WatchlistAddRequest) -> dict:
+def add_to_watchlist(req: WatchlistAddRequest, service: WorkspaceService) -> dict:
     result = service.watchlist_add(req.extensionId)
     if "error" in result:
         raise HTTPException(status_code=400, detail=result["error"])
@@ -252,15 +301,15 @@ def add_to_watchlist(req: WatchlistAddRequest) -> dict:
 
 
 @router.delete("/watchlist/{extension_id}")
-def remove_from_watchlist(extension_id: str) -> dict:
-    if not _EXT_ID_RE.match(extension_id):
+def remove_from_watchlist(extension_id: str, service: WorkspaceService) -> dict:
+    if not _EXT_ID_RE.fullmatch(extension_id):
         raise HTTPException(status_code=400, detail="Invalid extension ID format")
     return service.watchlist_remove(extension_id)
 
 
 @router.post("/watchlist/{extension_id}/check")
-def check_watched_extension(extension_id: str) -> dict:
-    if not _EXT_ID_RE.match(extension_id):
+def check_watched_extension(extension_id: str, service: WorkspaceService) -> dict:
+    if not _EXT_ID_RE.fullmatch(extension_id):
         raise HTTPException(status_code=400, detail="Invalid extension ID format")
     result = service.watchlist_check(extension_id)
     if "error" in result:
@@ -269,7 +318,7 @@ def check_watched_extension(extension_id: str) -> dict:
 
 
 @router.post("/watchlist/check-all")
-def check_all_watched() -> list[dict]:
+def check_all_watched(service: WorkspaceService) -> list[dict]:
     return service.watchlist_check_all()
 
 
@@ -277,10 +326,9 @@ def check_all_watched() -> list[dict]:
 
 
 @router.get("/stats")
-def public_stats() -> dict:
+def public_stats(service: WorkspaceService) -> dict:
     """Aggregate stats for the landing/fleet overview (no PII)."""
-    from backend.database import database
-    return database.scan_stats()
+    return service.database.scan_stats()
 
 
 # ── AI provider settings ────────────────────────────────────

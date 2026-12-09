@@ -55,7 +55,7 @@ It ships as a complete, end-to-end platform: a **companion Chrome extension** en
 
 ## Detection Accuracy
 
-These numbers come from `evaluation/run_evaluation.py` running the **full live pipeline** (real CRX downloads + static analysis) against a labeled dataset of known-malicious and popular-safe extension IDs. Re-run it yourself with `python -m evaluation.run_evaluation --live --write-readme`.
+The table below records a historical live evaluation. Run `python -m evaluation.run_evaluation --live` to measure the current pipeline. The evaluation reports coverage alongside metrics, since inconclusive results are excluded from the scored subset.
 
 <!-- METRICS:START -->
 ### Detection Accuracy — live evaluation
@@ -81,9 +81,9 @@ Confusion matrix (positive = malicious): TP=7, FP=3, TN=13, FN=0.
 
 | Feature | Detail |
 |:--------|:-------|
-| 🧭 **Tiered Verdicts** | `trusted`, `low_concern`, `moderate_risk`, `suspicious`, `known_malicious` |
+| 🧭 **Tiered Verdicts** | `trusted`, `low_concern`, `moderate_risk`, `suspicious`, `known_malicious`, and `unknown` (inconclusive) |
 | 🧠 **Multi-Dimensional Scoring** | `powerScore` (reach), `suspicionScore` (behavior), `reputationScore` (trust) |
-| 📦 **Deep Source Analysis** | Downloads CRX packages from Google, strips protobuf headers, extracts & analyzes source code in memory |
+| 📦 **Deep Source Analysis** | Streams bounded CRX downloads from Google and samples extension code and manifests |
 | 🌐 **Threat Intelligence** | Live domain scanning via VirusTotal, AlienVault OTX, and URLScan APIs |
 | 🤖 **AI Analysis** | Security summaries, risk explanations, and interactive chat with 13+ AI providers (BYOK) |
 | 🛡️ **Safe Recommendations** | Suggests trusted alternatives from a curated 200+ extension allowlist |
@@ -146,7 +146,9 @@ graph TD
 
 ## AI Provider Support (BYOK)
 
-ManifestGuard supports **Bring Your Own API Key** with 13+ providers. Keys are stored client-side only (localStorage) and sent as request headers — never persisted on the server.
+Open **AI settings**, select a provider and model, enter an API key, then choose **Test Connection** and **Save**. Select **Add AI explanations** before scanning to include summaries in the report. Open an extension's **AI** tab to ask what it can access, what drove the verdict, and what evidence to verify next.
+
+The provider receives selected findings and coverage details. The scanner assigns the verdict before AI generates its explanation. The dashboard saves the key in browser storage and sends it for AI requests. The backend uses it for the request without persisting it. Custom base URLs require the backend operator to list them in `MANIFESTGUARD_AI_ALLOWED_BASE_URLS`.
 
 | Provider | Free Tier | Default Model |
 |----------|:---------:|---------------|
@@ -244,12 +246,11 @@ Web UI   → http://127.0.0.1:5173
 
 The `extension/` directory contains a Manifest V3 companion extension that closes the loop — *an extension that audits your extensions*.
 
-1. Click the toolbar icon → **Audit my extensions**
-2. It enumerates installed extensions via the `chrome.management` API (no code injection, read-only)
-3. It POSTs their metadata to `/api/scans/online`
-4. It opens the dashboard deep-linked to the fresh report (`?scan=<id>`)
+1. Open `chrome://extensions`, enable **Developer mode**, and use **Load unpacked** to select the `extension/` directory.
+2. On the local or hosted dashboard, choose **Scan installed extensions**, then **Share inventory and scan**. Chrome provides extension metadata from that profile via its management permission.
+3. The backend samples Chrome Web Store source when it can retrieve a package matching the installed version. The report shows **Metadata only** for unpacked extensions, unavailable packages, and version mismatches.
 
-**Load it locally:** `chrome://extensions` → enable *Developer mode* → *Load unpacked* → select the `extension/` folder. Set your backend URL from the popup's settings. See `extension/README.md` for details.
+The dashboard can resume the scan from its report link. Hosted workspaces require a workspace access key for reports and API operations. The companion uses browser metadata without reading profile directories, active tabs, or browsing history. See [companion setup](extension/README.md) for supported origins and toolbar use.
 
 ---
 
@@ -258,11 +259,11 @@ The `extension/` directory contains a Manifest V3 companion extension that close
 Extension supply-chain attacks usually arrive through an **update** to an already-trusted extension (e.g. the real "Great Suspender" incident). ManifestGuard's watchlist re-analyzes tracked extensions and raises alerts on behavioral drift:
 
 - New permissions requested between versions
-- New network domains contacted
+- New domain references in sampled source
 - Obfuscation newly introduced
 - Risk verdict escalation
 
-Baselines and alerts are persisted in SQLite so drift is detected across restarts.
+Baselines and alerts are persisted in SQLite. Checks with unavailable source preserve the last analyzed version and source snapshot. Domain drift uses references found in sampled code, so checks work without threat-intelligence keys.
 
 ---
 
@@ -280,11 +281,14 @@ Baselines and alerts are persisted in SQLite so drift is detected across restart
 ## API Routes
 
 ```
-GET    /api/health                                          Health check
-POST   /api/scans/online                                    Scan extensions (from companion)
+GET    /api/health                                          Worker and database readiness
+GET    /api/session                                         Validate workspace access
+POST   /api/scans/online                                    Synchronous inventory scan
+POST   /api/scans/installed                                 Start installed scan and return an ID
+GET    /api/scans/installed/{scanId}                        Check installed scan progress
 POST   /api/scans/single                                    Scan single extension by ID
-POST   /api/scans/local                                     Scan locally installed extensions
-GET    /api/scans                                           List all scans
+POST   /api/scans/local                                     Optional local Windows disk scan
+GET    /api/scans                                           List recent store scans
 GET    /api/scans/{scanId}                                  Get scan detail
 GET    /api/scans/{scanId}/extensions                       List extensions in scan
 GET    /api/scans/{scanId}/extensions/{extId}               Extension detail
@@ -312,7 +316,7 @@ GET    /api/settings/ai/providers                           List available AI pr
 | HTML | Shareable styled audit report |
 | PDF | Zero-dependency printable summary |
 
-Reports are stored in `backend/data/{scanId}/`.
+Reports are generated on demand from the workspace database.
 
 ---
 
@@ -332,10 +336,20 @@ ALIENVAULT_OTX_KEY=              # AlienVault OTX pulse checks
 URLSCAN_API_KEY=                 # URLScan.io submissions
 
 # Server
-ALLOWED_ORIGINS=http://localhost:5173,chrome-extension://your-id
+ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+MANIFESTGUARD_ENABLE_LOCAL_SCAN=0
+MANIFESTGUARD_CRX_CHROME_VERSION=145.0.0.0
 ```
 
 ---
+
+## Local development checks
+
+A Windows operator can enable the separate disk endpoint by setting `MANIFESTGUARD_ENABLE_LOCAL_SCAN=1` on a loopback backend running as the Chrome profile owner. The endpoint uses the backend account's filesystem permissions. Hosted scanners use the companion.
+
+Run `python -m unittest tests.test_engines tests.test_v3_features tests.test_scan_regressions tests.test_production_readiness` for the offline regression suite. Build the dashboard with `npm run build` in `frontend/`.
+
+See [the operations runbook](ci/README.md) for hosted configuration, access key rotation, retention, and backup and restore.
 
 ## Security
 
@@ -346,7 +360,7 @@ ManifestGuard has been hardened against common attack vectors:
 - **Path traversal prevention** — Zip Slip protection during CRX extraction
 - **Thread-safe state** — Lock-based scan registry prevents race conditions
 - **No hardcoded secrets** — All keys via environment variables or client-side BYOK
-- **CORS restricted** — Only configured origins allowed
+- **CORS restricted** — Only configured web origins allowed
 - **AI keys never stored server-side** — BYOK keys are sent per-request via headers
 
 ---

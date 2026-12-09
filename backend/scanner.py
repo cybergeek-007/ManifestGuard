@@ -1,8 +1,4 @@
-"""ManifestGuard v4 — Core Scanning Engine.
-
-Online-only scanning engine. All local filesystem scanning has been removed.
-Score names: reach_score (was power_score), anomaly_score (was suspicion_score).
-"""
+"""Inspect extension manifests and source files and score the evidence."""
 from __future__ import annotations
 
 import re
@@ -10,10 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.allowlist import is_trusted
-from backend.intel import lookup_intel
-from backend.models import ExtensionFinding, ProfileInstall, ScanOptions, SuspiciousSignal
-from backend.reputation import compute_reputation_adjustment, fetch_reputation
-from backend.store import lookup_store_status
+from backend.models import SuspiciousSignal
 
 # ── Category inference keywords ──────────────────────────────
 CATEGORY_KEYWORDS: dict[str, list[str]] = {
@@ -27,20 +20,6 @@ CATEGORY_KEYWORDS: dict[str, list[str]] = {
     "shopping": ["coupon", "cashback", "price", "deal", "shopping", "honey", "discount"],
     "accessibility": ["dark mode", "dark reader", "high contrast", "screen reader", "text to speech", "dyslexia"],
     "media": ["youtube", "video", "spotify", "music", "picture in picture", "pip", "volume"],
-}
-
-# Permissions expected for each category — these should NOT trigger anomaly
-CATEGORY_EXPECTED_PERMISSIONS: dict[str, set[str]] = {
-    "password_manager": {"<all_urls>", "*://*/*", "cookies", "tabs", "webRequest", "storage", "activeTab", "scripting", "clipboardRead", "clipboardWrite"},
-    "ad_blocker": {"<all_urls>", "*://*/*", "webRequest", "webRequestBlocking", "declarativeNetRequest", "tabs", "storage"},
-    "privacy_tool": {"<all_urls>", "*://*/*", "webRequest", "webRequestBlocking", "proxy", "cookies", "tabs", "storage"},
-    "developer_tool": {"<all_urls>", "*://*/*", "tabs", "activeTab", "debugger", "scripting", "storage"},
-    "security_tool": {"<all_urls>", "*://*/*", "webRequest", "webRequestBlocking", "tabs", "cookies", "management", "storage"},
-    "productivity": {"<all_urls>", "*://*/*", "activeTab", "tabs", "storage", "clipboardRead", "clipboardWrite"},
-    "communication": {"<all_urls>", "*://*/*", "tabs", "activeTab", "storage", "notifications", "desktopCapture"},
-    "shopping": {"<all_urls>", "*://*/*", "tabs", "activeTab", "storage", "cookies"},
-    "accessibility": {"<all_urls>", "*://*/*", "tabs", "activeTab", "storage", "scripting"},
-    "media": {"<all_urls>", "*://*/*", "tabs", "activeTab", "storage"},
 }
 
 # v4: renamed from POWER_WEIGHTS
@@ -63,6 +42,11 @@ REACH_WEIGHTS = {
     "clipboardWrite": 8,
     "scripting": 6,
 }
+_ALL_SITE_HOSTS = {"<all_urls>", "all_urls", "*://*/*", "http://*/*", "https://*/*"}
+_LITERAL_SELECTOR = re.compile(
+    r"""\bquerySelector(?:All)?\s*\(\s*(?P<quote>['"])(?P<selector>(?:(?!(?P=quote))[^\r\n]){0,256})(?P=quote)"""
+)
+_PASSWORD_SELECTOR = re.compile(r"""\[\s*type\s*=\s*['"]?password['"]?\s*\]""", re.IGNORECASE)
 
 NARROW_PURPOSE_KEYWORDS = {
     "theme",
@@ -94,49 +78,63 @@ def parse_message_key(value: str) -> str | None:
     return m.group(1) if m else None
 
 
+def display_text(*values: object) -> str:
+    """Pick the first real display value, skipping unresolved Chrome message keys."""
+    for value in values:
+        if isinstance(value, str):
+            value = value.strip()
+            if value and value.casefold() != "unknown" and not parse_message_key(value):
+                return value
+    return ""
+
+
 def _lookup_message_key(messages: dict, key: str) -> str | None:
     for k, v in messages.items():
         if k.lower() == key.lower():
             if isinstance(v, dict):
-                return v.get("message", v.get("Message"))
+                value = v.get("message", v.get("Message"))
+                return value if isinstance(value, str) else None
             return None
     return None
 
 
 def resolve_localized_value(
-    value: str,
+    value: object,
     manifest_dir: Path,
     default_locale: str | None = None,
 ) -> str:
+    if not isinstance(value, str):
+        return ""
     key = parse_message_key(value)
     if not key:
         return value
 
     locales_dir = manifest_dir / "_locales"
-    if not locales_dir.exists():
+    root = manifest_dir.resolve()
+    if not locales_dir.is_dir() or not locales_dir.resolve().is_relative_to(root):
         return value
 
     candidate_locales = []
-    if default_locale:
+    if isinstance(default_locale, str) and re.fullmatch(r"[a-zA-Z0-9_-]+", default_locale):
         candidate_locales.append(default_locale)
     candidate_locales.extend(["en", "en_US", "en_GB"])
 
     for locale in candidate_locales:
         messages_path = locales_dir / locale / "messages.json"
-        if messages_path.exists():
+        if messages_path.is_file() and messages_path.resolve().is_relative_to(root):
             messages = read_json(messages_path)
-            if messages:
+            if isinstance(messages, dict):
                 resolved = _lookup_message_key(messages, key)
                 if resolved:
                     return resolved
 
     # Try any available locale
-    for locale_dir in locales_dir.iterdir():
+    for locale_dir in sorted(locales_dir.iterdir()):
         if locale_dir.is_dir():
             messages_path = locale_dir / "messages.json"
-            if messages_path.exists():
+            if messages_path.is_file() and messages_path.resolve().is_relative_to(root):
                 messages = read_json(messages_path)
-                if messages:
+                if isinstance(messages, dict):
                     resolved = _lookup_message_key(messages, key)
                     if resolved:
                         return resolved
@@ -153,14 +151,20 @@ def version_key(version: str) -> tuple:
 
 def flatten_host_permissions(manifest: dict) -> list[str]:
     hosts = list(manifest.get("host_permissions", []))
-    hosts.extend(manifest.get("optional_host_permissions", []))
+    hosts.extend(
+        value for value in manifest.get("permissions", [])
+        if value == "<all_urls>" or "://" in value
+    )
     for cs in manifest.get("content_scripts", []):
         hosts.extend(cs.get("matches", []))
     return sorted(set(hosts))
 
 
 def extract_permissions(manifest: dict, key: str = "permissions") -> list[str]:
-    return sorted(set(manifest.get(key, [])))
+    return sorted({
+        value for value in manifest.get(key, [])
+        if value != "<all_urls>" and "://" not in value
+    })
 
 
 def extract_scripts(manifest: dict) -> list[str]:
@@ -183,8 +187,9 @@ def analyze_codebase(package_root: Path, manifest: dict[str, Any], permissions: 
 
     signals: list[SuspiciousSignal] = []
     timeline: list[str] = []
-    snippets: list[str] = []
     text_blobs: list[str] = []
+    scripts: list[str] = []
+    remaining_bytes = 8 * 1024 * 1024
 
     background_files = set()
     bg = manifest.get("background", {})
@@ -197,10 +202,13 @@ def analyze_codebase(package_root: Path, manifest: dict[str, Any], permissions: 
 
     for path in script_paths[:200]:
         try:
-            # v4: skip files > 1MB (likely bundled libraries)
-            if path.stat().st_size > 1_000_000:
+            size = path.stat().st_size
+            if path.is_symlink() or not path.resolve().is_relative_to(package_root.resolve()):
+                continue
+            if size > min(1_000_000, remaining_bytes):
                 continue
             text = path.read_text(encoding="utf-8", errors="ignore")
+            remaining_bytes -= size
             
             # Phase 2: capture first 50 lines of background script
             if path.name in background_files and not background_snippet:
@@ -209,58 +217,62 @@ def analyze_codebase(package_root: Path, manifest: dict[str, Any], permissions: 
                 
             # Phase 2: capture largest obfuscated string if obfuscated
             if "_0x" in text:
-                matches = re.findall(r"['\"](_0x[a-f0-9]{4,}.*?)['\"]", text, re.IGNORECASE)
-                for m in matches:
-                    if len(m) > len(largest_obfuscated_string) and len(m) <= 1000:
-                        largest_obfuscated_string = m
+                for match in re.finditer(r"""['"](_0x[a-f0-9]{4}[^'"\r\n]{0,993})['"]""", text, re.IGNORECASE):
+                    value = match[1]
+                    if len(value) > len(largest_obfuscated_string):
+                        largest_obfuscated_string = value
                         
         except Exception:
             continue
         text_blobs.append(text)
-        if len(text) > 0:
-            snippets.append(f"{path.name}:{len(text)}")
+        if path.suffix != ".json":
+            scripts.append(text)
+        if not remaining_bytes:
+            break
 
-    combined = "\n".join(text_blobs)
+    combined = "\n".join(scripts)
 
-    # Tuned remote heartbeat: Require actual fetch/XHR API usage near a URL or high confidence heartbeat APIs
-    has_network_api = bool(re.search(r'(?:fetch|axios\.[a-z]+|\$\.(?:ajax|get|post))\s*\(|XMLHttpRequest|sendBeacon', combined))
-    has_heartbeat_api = bool(re.search(r'alarms\.create|setInterval|setTimeout', combined))
-    has_url = bool(re.search(r"https?://[^\s\"']+", combined))
-    
-    if has_url and has_network_api and has_heartbeat_api:
+    if any(
+        re.search(r'alarms\.create\s*\(|\bsetInterval\s*\(', script)
+        and re.search(r'\b(?:fetch|sendBeacon|axios\.[a-z]+)\s*\(\s*[\'"]https?://', script)
+        for script in scripts
+    ):
         signals.append(
             SuspiciousSignal(
                 code="remote_heartbeat",
                 title="Remote heartbeat or configuration fetch",
-                severity=15,
-                detail="The package appears to contact external services on a schedule or during background activity.",
-                evidence=["fetch/XHR + setInterval/alarms + URL present"],
+                severity=8,
+                detail="A script contains both a recurring timer and a direct request to a remote URL.",
+                evidence=["Recurring timer and remote request in the same script."],
             )
         )
         timeline.append("Detected code patterns consistent with remote config or heartbeat traffic.")
 
-    if re.search(r"createElement\s*\(\s*['\"]script['\"]\s*\)", combined) and re.search(r"\.src\s*=\s*['\"]https?://", combined):
+    remote_script = re.compile(
+        r"""(?P<element>[\w$]+)\s*=\s*(?:document\.)?createElement\s*\(\s*['"]script['"]\s*\)"""
+        r"""[\s\S]{0,600}?(?<![\w$])(?P=element)\.src\s*=\s*['"]https?://"""
+    )
+    if any(remote_script.search(script) for script in scripts):
         signals.append(
             SuspiciousSignal(
                 code="remote_script_injection",
                 title="Remote script injection",
-                severity=35,
+                severity=45,
                 detail="The extension appears to create script elements that load remote JavaScript into pages.",
                 evidence=["Dynamic script element with remote src."],
             )
         )
         timeline.append("Detected dynamic loading of remote JavaScript into the page context.")
 
-    has_csp_ref = "content-security-policy" in combined.lower()
-    has_modify = "modifyHeaders" in combined
+    has_csp_rule = any("content-security-policy" in text.lower() and "modifyHeaders" in text for text in text_blobs)
     has_modify_perm = {"webRequest", "webRequestBlocking", "declarativeNetRequest"} & set(permissions)
-    if has_csp_ref and has_modify and has_modify_perm:
+    if has_csp_rule and has_modify_perm:
         signals.append(
             SuspiciousSignal(
                 code="csp_tampering",
                 title="CSP or header tampering",
                 severity=18,
-                detail="The extension actively modifies Content-Security-Policy headers using browser APIs.",
+                detail="The same file references Content-Security-Policy and header modification rules.",
                 evidence=["content-security-policy + modifyHeaders"],
             )
         )
@@ -281,7 +293,7 @@ def analyze_codebase(package_root: Path, manifest: dict[str, Any], permissions: 
         timeline.append("Detected heavy obfuscation or runtime code construction.")
 
     normalized_hosts = set(host_permissions)
-    if any(value in normalized_hosts for value in ["<all_urls>", "*://*/*"]) and {"cookies", "webRequest", "tabs"} & set(permissions):
+    if normalized_hosts & _ALL_SITE_HOSTS and {"cookies", "webRequest", "tabs"} & set(permissions):
         signals.append(
             SuspiciousSignal(
                 code="broad_host_cookie_combo",
@@ -301,7 +313,7 @@ def analyze_codebase(package_root: Path, manifest: dict[str, Any], permissions: 
         ]
     )
     if any(keyword in narrow_words for keyword in NARROW_PURPOSE_KEYWORDS) and (
-        any(value in normalized_hosts for value in ["<all_urls>", "*://*/*"]) or {"cookies", "webRequestBlocking", "proxy"} & set(permissions)
+        normalized_hosts & _ALL_SITE_HOSTS or {"cookies", "webRequestBlocking", "proxy"} & set(permissions)
     ):
         signals.append(
             SuspiciousSignal(
@@ -321,13 +333,13 @@ def analyze_codebase(package_root: Path, manifest: dict[str, Any], permissions: 
         signals.append(
             SuspiciousSignal(
                 code="data_exfiltration",
-                title="Data exfiltration pattern",
-                severity=32,
-                detail="The extension reads browser cookies/storage AND sends data to external servers — a classic data harvesting pattern.",
+                title="Cookie access and network capabilities",
+                severity=0,
+                detail="The package contains cookie reads and network APIs. Static co-occurrence does not establish that cookies are sent.",
                 evidence=["chrome.cookies.getAll + external fetch/XHR"],
             )
         )
-        timeline.append("Detected cookie/data reading combined with external data transmission.")
+        timeline.append("Found cookie access and network APIs in the package.")
 
     # Keylogger
     if re.search(r'addEventListener\s*\(\s*[\'\"]key(?:down|press|up)[\'\"]', combined) and (
@@ -336,13 +348,13 @@ def analyze_codebase(package_root: Path, manifest: dict[str, Any], permissions: 
         signals.append(
             SuspiciousSignal(
                 code="keylogger_pattern",
-                title="Keylogger behavior",
-                severity=35,
-                detail="The extension listens for keyboard events on the document/window level — a pattern commonly used for keystroke logging.",
+                title="Keyboard event listeners",
+                severity=0,
+                detail="The package contains keyboard event listeners, which can implement shortcuts and other input features.",
                 evidence=["document/window keydown/keypress listener"],
             )
         )
-        timeline.append("Detected document-level keyboard event interception.")
+        timeline.append("Found keyboard event listeners in the package.")
 
     # Screen capture
     if re.search(r'chrome\.tabs\.captureVisibleTab|getDisplayMedia|captureStream', combined):
@@ -350,7 +362,7 @@ def analyze_codebase(package_root: Path, manifest: dict[str, Any], permissions: 
             SuspiciousSignal(
                 code="screen_capture",
                 title="Screen capture capability",
-                severity=28,
+                severity=0,
                 detail="The extension can capture screenshots or screen recordings of browser tabs.",
                 evidence=re.findall(r'captureVisibleTab|getDisplayMedia|captureStream', combined)[:3],
             )
@@ -363,7 +375,7 @@ def analyze_codebase(package_root: Path, manifest: dict[str, Any], permissions: 
             SuspiciousSignal(
                 code="clipboard_theft",
                 title="Clipboard reading",
-                severity=25,
+                severity=0,
                 detail="The extension reads clipboard content — could be used to steal copied passwords, keys, or sensitive data.",
                 evidence=["navigator.clipboard.readText or execCommand('paste')"],
             )
@@ -372,14 +384,13 @@ def analyze_codebase(package_root: Path, manifest: dict[str, Any], permissions: 
 
     # Crypto mining patterns
     if re.search(r'WebAssembly\.instantiate|WebAssembly\.compile', combined) and (
-        re.search(r'stratum|coinhive|cryptonight|minergate|hashrate', combined, re.IGNORECASE)
-        or re.search(r'SharedArrayBuffer|postMessage.*worker', combined)
+        re.search(r'stratum\+tcp://|coinhive|cryptonight|minergate', combined, re.IGNORECASE)
     ):
         signals.append(
             SuspiciousSignal(
                 code="crypto_mining",
                 title="Potential crypto mining",
-                severity=30,
+                severity=35,
                 detail="The extension loads WebAssembly modules with patterns associated with cryptocurrency mining.",
                 evidence=["WebAssembly + mining pool indicators"],
             )
@@ -387,19 +398,19 @@ def analyze_codebase(package_root: Path, manifest: dict[str, Any], permissions: 
         timeline.append("Detected WebAssembly usage with crypto mining indicators.")
 
     # Credential form access
-    if re.search(r'querySelector(?:All)?\s*\(\s*[\'\"].*(?:input\[type.*password|type=[\'\"]password)', combined) and (
-        re.search(r'\.value', combined)
+    if ".value" in combined and any(
+        _PASSWORD_SELECTOR.search(match["selector"]) for match in _LITERAL_SELECTOR.finditer(combined)
     ):
         signals.append(
             SuspiciousSignal(
                 code="credential_access",
                 title="Credential form access",
-                severity=30,
+                severity=0,
                 detail="The extension accesses password input fields and reads their values — legitimate for password managers, suspicious for others.",
                 evidence=["querySelector('input[type=password]') + .value access"],
             )
         )
-        timeline.append("Detected password field value extraction.")
+        timeline.append("Found password field selectors and value access in the package.")
 
     if not timeline:
         timeline.append("No high-confidence malicious code patterns were detected in the source code scan.")
@@ -415,13 +426,12 @@ def compute_reach_score(permissions: list[str], host_permissions: list[str]) -> 
 
     Measures the breadth of host/permission access an extension has.
     """
-    score = 0
-    for permission in permissions:
-        score += REACH_WEIGHTS.get(permission, 2)
-    for permission in host_permissions:
-        score += REACH_WEIGHTS.get(permission, 0)
-    if any(host in {"<all_urls>", "*://*/*"} for host in host_permissions):
-        score += 10
+    hosts = set(host_permissions)
+    requested = set(permissions)
+    hosts.update(requested & _ALL_SITE_HOSTS)
+    score = sum(REACH_WEIGHTS.get(permission, 2) for permission in requested - _ALL_SITE_HOSTS)
+    if hosts & _ALL_SITE_HOSTS:
+        score += 50 if hosts & {"<all_urls>", "all_urls", "*://*/*"} else min(50, 30 * len(hosts & _ALL_SITE_HOSTS))
     return min(score, 100)
 
 
@@ -442,36 +452,17 @@ def compute_anomaly_score(
     category: str | None = None,
     permissions: list[str] | None = None,
 ) -> int:
-    """Compute the Behavioral Anomaly Score (v4: renamed from Suspicion Score).
-
-    Measures weird code patterns, heuristic signal severity, and static intel.
-    """
-    filtered_signals = list(signals)
-
-    # If extension belongs to a known category, remove signals caused by expected permissions
-    if category and category in CATEGORY_EXPECTED_PERMISSIONS:
-        expected = CATEGORY_EXPECTED_PERMISSIONS[category]
-        actual_perms = set(permissions or [])
-        if actual_perms <= expected:
-            filtered_signals = [
-                s for s in filtered_signals
-                if s.code != "broad_host_cookie_combo" and s.code != "purpose_permission_mismatch"
-            ]
-
-    # If extension is on the trusted allowlist, zero out most code-level signals
-    if is_trusted(extension_id):
-        filtered_signals = [s for s in filtered_signals if s.code not in {
-            "broad_host_cookie_combo", "purpose_permission_mismatch", "csp_tampering",
-            "credential_access", "keylogger_pattern", "data_exfiltration",
-            "screen_capture", "clipboard_theft",
-        }]
-
-    score = sum(signal.severity for signal in filtered_signals)
-    if intel_count:
-        score += 40
-    if store_status == "unavailable_or_removed":
-        score += 20
-    return min(score, 100)
+    """Score independent behavioral evidence. Capabilities remain in the report."""
+    context_only = {
+        "broad_host_cookie_combo", "purpose_permission_mismatch", "credential_access",
+        "keylogger_pattern", "data_exfiltration", "screen_capture", "clipboard_theft",
+        "ai_deceptive_intent",
+    }
+    weights: dict[str, int] = {}
+    for signal in signals:
+        if signal.code not in context_only:
+            weights[signal.code] = max(weights.get(signal.code, 0), signal.severity)
+    return min(100, sum(weights.values()) + (40 if intel_count else 0))
 
 
 def choose_verdict(
@@ -481,68 +472,23 @@ def choose_verdict(
     store_status: str,
     extension_id: str = "",
     reputation_score: int = -1,
+    *,
+    source_reviewed: bool = True,
 ) -> tuple[str, str | None]:
-    """V4 verdict ladder — deterministic, evidence-based.
-
-    Returns (verdict, sub_verdict) tuple.
-
-    Verdicts: known_malicious, suspicious, moderate_risk, trusted, low_concern.
-    """
-    # 1. Hard override — confirmed threat intel match
+    """Classify evidence, keeping exposure and coverage visible independently."""
     if intel_count > 0:
         return "known_malicious", "Threat Intel Match"
-
-    # 2. CWS removed — escalate but NOT to known_malicious
-    #    Many legitimate extensions get delisted. Only escalate to known_malicious
-    #    if there are also suspicious signals.
+    if anomaly_score >= 60:
+        return "suspicious", None
+    if anomaly_score >= 30:
+        return "moderate_risk", None
+    if not source_reviewed:
+        return "unknown", "Source code unavailable"
     if store_status == "unavailable_or_removed":
-        if anomaly_score >= 40:
-            return "known_malicious", "CWS Removed + Suspicious Behavior"
-        return "moderate_risk", "CWS Removed"
-
-    # 3. Allowlist fast-path — if explicitly trusted and no intel match
-    if is_trusted(extension_id):
+        return "low_concern", "Store listing unavailable"
+    if anomaly_score < 15 and is_trusted(extension_id):
         return "trusted", "Allowlist"
-
-    # 4. High anomaly — suspicious regardless of reputation
-    if anomaly_score >= 70:
-        return "suspicious", None
-
-    # 5. High anomaly + low/unknown reputation → suspicious
-    if anomaly_score >= 50 and reputation_score < 40:
-        return "suspicious", None
-
-    # 6. Moderate anomaly + any concern → moderate_risk
-    if anomaly_score >= 30 and reputation_score < 50:
-        return "moderate_risk", None
-
-    # 7. High reach + low reputation → moderate_risk (even without anomaly)
-    if reach_score >= 60 and reputation_score < 30 and reputation_score >= 0:
-        return "moderate_risk", "High Reach, Low Reputation"
-
-    # 8. High reach + high reputation → trusted
-    if reach_score >= 40 and reputation_score >= 70:
-        return "trusted", "High Reach, Verified"
-
-    # 9. Low reach + clean behavior → low_concern
-    if reach_score < 30 and anomaly_score < 15:
-        return "low_concern", None
-
-    # 10. Unknown reputation — be cautious
-    if reputation_score < 0:
-        if anomaly_score >= 20:
-            return "moderate_risk", "Unknown Publisher"
-        if reach_score >= 50:
-            return "moderate_risk", "Unknown Publisher, High Reach"
-        return "low_concern", None
-
-    # 11. Known reputation, low anomaly → trusted
-    if reputation_score >= 50 and anomaly_score < 20:
+    if anomaly_score < 15 and reputation_score >= 70:
         return "trusted", None
-
-    # 12. Catch-all — moderate reach or moderate anomaly
-    if anomaly_score >= 15 or reach_score >= 40:
-        return "moderate_risk", None
-
-    return "low_concern", None
+    return "low_concern", "Broad access" if reach_score >= 50 else None
 

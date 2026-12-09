@@ -15,13 +15,16 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+
+from backend.config import data_directory
 
 # ── Cache settings ───────────────────────────────────────────────────
 _CACHE_TTL_SECONDS = 24 * 60 * 60  # 24 hours
 _MAX_MEMORY_CACHE = 500  # Evict oldest entries beyond this
-_CACHE_DIR = Path(__file__).resolve().parent / "data" / "reputation_cache"
+_CACHE_DIR = data_directory() / "reputation_cache"
 _MEMORY_CACHE: dict[str, tuple[float, "ReputationResult"]] = {}
 _CACHE_LOCK = threading.Lock()
 
@@ -46,6 +49,7 @@ class ReputationResult:
     is_established_publisher: bool = False
     reputation_score: int = 0
     lookup_status: str = "unknown"  # "success" | "not_found" | "error" | "unknown"
+    listing_name: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -126,13 +130,13 @@ def _compute_reputation_score(r: ReputationResult) -> int:
 
 def _parse_user_count(text: str) -> tuple[int, str]:
     """Extract user count from CWS page text like '10,000,000+ users'."""
-    match = re.search(r'([\d,]+)\+?\s*users', text, re.IGNORECASE)
+    match = re.search(r'(\d[\d,]*)\+?\s*users', text, re.IGNORECASE)
     if match:
         display = match.group(0)
         count = int(match.group(1).replace(",", ""))
         return count, display
     # Try alternate format "10M users"
-    match = re.search(r'([\d.]+)\s*([KMB])\+?\s*users', text, re.IGNORECASE)
+    match = re.search(r'(\d+(?:\.\d+)?)\s*([KMB])\+?\s*users', text, re.IGNORECASE)
     if match:
         num = float(match.group(1))
         suffix = match.group(2).upper()
@@ -162,7 +166,7 @@ def _parse_rating(text: str) -> tuple[float, int]:
     if review_match:
         reviews = int(review_match.group(1))
     else:
-        review_match = re.search(r'([\d,]+)\s*(?:reviews?|ratings?)', text, re.IGNORECASE)
+        review_match = re.search(r'(\d[\d,]*)\s*(?:reviews?|ratings?)', text, re.IGNORECASE)
         if review_match:
             reviews = int(review_match.group(1).replace(",", ""))
 
@@ -217,6 +221,18 @@ def _check_publisher_badges(text: str) -> tuple[bool, bool]:
     return is_featured, is_established
 
 
+class _ListingTitle(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.name = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "meta":
+            values = dict(attrs)
+            if values.get("property") == "og:title" and values.get("content"):
+                self.name = (values["content"] or "").removesuffix(" - Chrome Web Store").strip()
+
+
 def _scrape_cws_page(extension_id: str, timeout: float = 6.0) -> ReputationResult:
     """Scrape the Chrome Web Store detail page for extension metadata."""
     result = ReputationResult(extension_id=extension_id)
@@ -248,6 +264,12 @@ def _scrape_cws_page(extension_id: str, timeout: float = 6.0) -> ReputationResul
         return result
 
     # Parse the page
+    title = _ListingTitle()
+    title.feed(body)
+    if not title.name or title.name.casefold() == "chrome web store":
+        result.lookup_status = "error"
+        return result
+    result.listing_name = title.name
     result.user_count, result.user_count_display = _parse_user_count(body)
     result.star_rating, result.review_count = _parse_rating(body)
     result.developer_name = _parse_developer(body)
@@ -278,7 +300,10 @@ def _read_disk_cache(extension_id: str) -> ReputationResult | None:
         cached_at = data.get("_cached_at", 0)
         if time.time() - cached_at > _CACHE_TTL_SECONDS:
             return None
-        return ReputationResult.from_dict(data)
+        result = ReputationResult.from_dict(data)
+        if result.lookup_status == "success" and not result.listing_name:
+            return None
+        return result
     except Exception:
         return None
 

@@ -18,7 +18,7 @@ const CATEGORY_ICONS: Record<string, string> = {
   google_official: '🔵', microsoft_official: '🟦', vpn_security: '🌐',
 };
 
-type SortKey = 'name' | 'verdict' | 'trustScore' | 'reach' | 'anomaly';
+type SortKey = 'name' | 'verdict' | 'reputation' | 'reach' | 'anomaly';
 type SortDir = 'asc' | 'desc';
 
 const PAGE_SIZE = 15;
@@ -26,6 +26,14 @@ const PAGE_SIZE = 15;
 const VERDICT_ORDER: Record<string, number> = {
   known_malicious: 5, suspicious: 4, moderate_risk: 3, low_concern: 2, trusted: 1, unknown: 0,
 };
+
+const COLUMNS: { key: SortKey; label: string }[] = [
+  { key: 'name', label: 'Extension' },
+  { key: 'verdict', label: 'Verdict' },
+  { key: 'reputation', label: 'Reputation' },
+  { key: 'reach', label: 'Reach' },
+  { key: 'anomaly', label: 'Anomaly' },
+];
 
 function statusDotClass(verdict: string): string {
   if (verdict === 'trusted' || verdict === 'low_concern') return 'safe';
@@ -55,7 +63,7 @@ export default function InventoryTable({ extensions, filters, onFilterChange, on
       switch (sortKey) {
         case 'name': cmp = a.name.localeCompare(b.name); break;
         case 'verdict': cmp = (VERDICT_ORDER[a.verdict] ?? 0) - (VERDICT_ORDER[b.verdict] ?? 0); break;
-        case 'trustScore': cmp = Math.max(0, 100 - a.anomalyScore) - Math.max(0, 100 - b.anomalyScore); break;
+        case 'reputation': cmp = (a.reputationScore ?? -1) - (b.reputationScore ?? -1); break;
         case 'reach': cmp = a.reachScore - b.reachScore; break;
         case 'anomaly': cmp = a.anomalyScore - b.anomalyScore; break;
       }
@@ -67,7 +75,7 @@ export default function InventoryTable({ extensions, filters, onFilterChange, on
   const pageItems = sorted.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
 
   // Reset page when filters change
-  useEffect(() => { setPage(0); }, [filters.verdict, filters.storeStatus, filters.query]);
+  useEffect(() => { setPage(0); }, [extensions, filters.verdict, filters.storeStatus, filters.query]);
 
   function handleSort(key: SortKey) {
     if (sortKey === key) {
@@ -77,11 +85,6 @@ export default function InventoryTable({ extensions, filters, onFilterChange, on
       setSortDir('desc');
     }
   }
-
-  const sortIndicator = (key: SortKey) => {
-    if (sortKey !== key) return '';
-    return sortDir === 'asc' ? ' ↑' : ' ↓';
-  };
 
   return (
     <div className="inventory-panel">
@@ -112,6 +115,7 @@ export default function InventoryTable({ extensions, filters, onFilterChange, on
             <option value="moderate_risk">Moderate risk</option>
             <option value="suspicious">Suspicious</option>
             <option value="known_malicious">Malicious</option>
+            <option value="unknown">Inconclusive</option>
           </select>
         </div>
       </div>
@@ -121,23 +125,24 @@ export default function InventoryTable({ extensions, filters, onFilterChange, on
         <table className="inventory-table">
           <thead>
             <tr>
-              <th onClick={() => handleSort('name')} aria-label="Sort by name">Extension{sortIndicator('name')}</th>
-              <th onClick={() => handleSort('verdict')} aria-label="Sort by verdict">Verdict{sortIndicator('verdict')}</th>
-              <th onClick={() => handleSort('trustScore')} aria-label="Sort by trust score">Trust{sortIndicator('trustScore')}</th>
-              <th onClick={() => handleSort('reach')} aria-label="Sort by reach score">Reach{sortIndicator('reach')}</th>
-              <th onClick={() => handleSort('anomaly')} aria-label="Sort by anomaly score">Anomaly{sortIndicator('anomaly')}</th>
+              {COLUMNS.map(({ key, label }) => (
+                <th key={key} scope="col" aria-sort={key === sortKey ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}>
+                  <button type="button" className="audit-table-sort" onClick={() => handleSort(key)}>
+                    {label}{key === sortKey && <span aria-hidden="true">{sortDir === 'asc' ? ' ↑' : ' ↓'}</span>}
+                  </button>
+                </th>
+              ))}
             </tr>
           </thead>
           <tbody>
             {pageItems.map(item => {
-              const trustScore = Math.max(0, 100 - item.anomalyScore);
-              const trustClass = trustScore >= 70 ? 'high' : trustScore >= 40 ? 'medium' : 'low';
+              const reputation = item.reputationScore ?? -1;
+              const reputationClass = reputation >= 70 ? 'high' : reputation >= 40 ? 'medium' : 'low';
               return (
                 <tr
                   key={item.id}
                   onClick={() => onSelectExtension(item.id)}
                   className={item.id === selectedExtensionId ? 'row-active' : ''}
-                  aria-label={`Select ${item.name}`}
                 >
                   <td>
                     <div className="table-name">
@@ -145,13 +150,20 @@ export default function InventoryTable({ extensions, filters, onFilterChange, on
                       {item.category && CATEGORY_ICONS[item.category] && (
                         <span className="category-icon" title={item.category.replace(/_/g, ' ')}>{CATEGORY_ICONS[item.category]}</span>
                       )}
-                      <span className="table-name-text">{item.name}</span>
+                      <button
+                        type="button"
+                        className="table-name-text audit-table-name"
+                        title={item.name}
+                        onClick={event => { event.stopPropagation(); onSelectExtension(item.id); }}
+                      >
+                        {item.name}
+                      </button>
                     </div>
                   </td>
                   <td><VerdictBadge verdict={item.verdict} size="sm" /></td>
-                  <td><span className={`trust-score ${trustClass}`}>{trustScore}</span></td>
+                  <td>{reputation < 0 ? '—' : <span className={`trust-score ${reputationClass}`}>{reputation}</span>}</td>
                   <td>{item.reachScore}</td>
-                  <td>{item.anomalyScore}</td>
+                  <td>{item.verdict === 'unknown' ? '—' : item.anomalyScore}</td>
                 </tr>
               );
             })}

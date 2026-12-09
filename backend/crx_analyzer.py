@@ -8,28 +8,41 @@ without needing local filesystem access to the user's browser profile.
 from __future__ import annotations
 
 import io
-import os
+import re
 import shutil
 import ssl
 import struct
 import tempfile
+import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
+
+from backend.store import CHROME_UPDATE_VERSION
 
 # ── CRX download endpoint ───────────────────────────────────
 # Google's update server — returns a redirect to the actual CRX file.
 CRX_DOWNLOAD_URL = (
     "https://clients2.google.com/service/update2/crx"
-    "?response=redirect&prodversion=125.0.0.0"
+    f"?response=redirect&prodversion={CHROME_UPDATE_VERSION}"
     "&acceptformat=crx2,crx3"
     "&x=id%3D{extension_id}%26installsource%3Dondemand%26uc"
 )
 
-_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/125.0.0.0"
+_USER_AGENT = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/{CHROME_UPDATE_VERSION}"
+_DOWNLOAD_HOSTS = {"clients2.google.com", "clients2.googleusercontent.com", "redirector.gvt1.com"}
+
+
+class _ChromeDownloadRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        url = urlsplit(newurl)
+        if url.scheme != "https" or url.hostname not in _DOWNLOAD_HOSTS or url.port not in {443, None}:
+            raise urllib.error.URLError("Unexpected Chrome download host")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 @dataclass(slots=True)
@@ -94,55 +107,67 @@ def _strip_crx_header(data: bytes) -> bytes:
         return data
 
 
-def download_crx(extension_id: str, timeout: float = 15.0, max_size: int = 20 * 1024 * 1024) -> bytes | None:
-    """Download a CRX file from Google's update servers.
-
-    Returns the raw CRX bytes, or None if download fails.
-    max_size caps the download at 20MB to prevent memory exhaustion — header
-    stripping copies the buffer, so a large CRX momentarily uses ~2x its size,
-    which can OOM-kill a constrained worker (e.g. Render free tier, 512MB).
-    """
+def _download_crx(extension_id: str, output: BinaryIO, timeout: float = 20.0) -> str | None:
+    """Stream a bounded package to disk, returning a coverage reason on failure."""
+    if not re.fullmatch(r"[a-p]{32}", extension_id):
+        return "Invalid Chrome extension ID"
     url = CRX_DOWNLOAD_URL.format(extension_id=extension_id)
     request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
-    context = ssl.create_default_context()
-
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()), _ChromeDownloadRedirect()
+    )
+    max_size = 64 * 1024 * 1024
+    deadline = time.monotonic() + timeout
     try:
-        with urllib.request.urlopen(request, timeout=timeout, context=context) as resp:
-            data = resp.read(max_size + 1)
-            if len(data) > max_size:
-                return None  # Too large
-            return data
+        with opener.open(request, timeout=timeout) as resp:
+            if resp.status == 204:
+                return "Chrome Web Store did not provide a package"
+            while chunk := resp.read1(256 * 1024):
+                if time.monotonic() > deadline:
+                    return "Package download exceeded the time limit"
+                if output.tell() + len(chunk) > max_size:
+                    return "Chrome Web Store package exceeds the 64 MB download limit"
+                output.write(chunk)
+            if not output.tell():
+                return "Chrome Web Store did not provide a package"
+            output.seek(0)
     except urllib.error.HTTPError as exc:
-        if exc.code in (404, 204):
-            return None
-        return None
-    except Exception:
-        return None
+        return f"Chrome Web Store package request returned HTTP {exc.code}"
+    except (OSError, ValueError):
+        return "Chrome Web Store package download failed"
+    return None
 
 
-def extract_crx(crx_data: bytes, dest_dir: Path) -> bool:
+def extract_crx(crx_data: bytes | BinaryIO, dest_dir: Path) -> bool:
     """Extract a CRX file to a destination directory.
 
-    Strips the CRX header and extracts the ZIP payload.
-    Returns True if extraction succeeded.
+    ZIP offsets are relative to the package's ZIP data, so zipfile handles
+    the CRX prefix directly.
     """
-    zip_data = _strip_crx_header(crx_data)
+    archive = io.BytesIO(crx_data) if isinstance(crx_data, bytes) else crx_data
     dest_resolved = dest_dir.resolve()
 
     try:
-        with zipfile.ZipFile(io.BytesIO(zip_data)) as zf:
-            for info in zf.infolist():
-                # Skip very large files (> 1MB) to prevent abuse
-                if info.file_size > 1 * 1024 * 1024:
+        with zipfile.ZipFile(archive) as zf:
+            remaining = 32 * 1024 * 1024
+            files = sorted(zf.infolist(), key=lambda info: (
+                info.filename != "manifest.json", not info.filename.startswith("_locales/"),
+            ))
+            for info in files:
+                if Path(info.filename).suffix.lower() not in {".js", ".mjs", ".cjs", ".html", ".json"}:
                     continue
-                # Security: resolve the full output path and verify it stays
-                # within dest_dir.  Catches ../, ..\, symlinks, etc.
-                target = (dest_dir / info.filename).resolve()
-                if not str(target).startswith(str(dest_resolved)):
-                    continue  # path traversal attempt — skip
+                # Skip very large files (> 1MB) to prevent abuse
+                if info.file_size > min(1024 * 1024, remaining):
+                    continue
+                target = (dest_dir / info.filename.replace("\\", "/")).resolve()
+                if not target.is_relative_to(dest_resolved):
+                    continue
                 zf.extract(info, dest_dir)
+                remaining -= info.file_size
+                if not remaining:
+                    break
         return True
-    except (zipfile.BadZipFile, Exception):
+    except (OSError, RuntimeError, ValueError, zipfile.BadZipFile):
         return False
 
 
@@ -156,18 +181,16 @@ def download_and_extract(extension_id: str) -> CrxDownloadResult:
 
     result = CrxDownloadResult(extension_id=extension_id, success=False)
 
-    # Download
-    crx_data = download_crx(extension_id)
-    if not crx_data:
-        result.error = "CRX download failed — extension may not be on Chrome Web Store"
-        return result
+    with tempfile.TemporaryFile() as package:
+        result.error = _download_crx(extension_id, package) or ""
+        if result.error:
+            return result
 
-    # Extract to temp directory
-    temp_dir = Path(tempfile.mkdtemp(prefix=f"mg_crx_{extension_id[:8]}_"))
-    if not extract_crx(crx_data, temp_dir):
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        result.error = "Failed to extract CRX archive"
-        return result
+        temp_dir = Path(tempfile.mkdtemp(prefix=f"mg_crx_{extension_id[:8]}_"))
+        if not extract_crx(package, temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            result.error = "Failed to extract CRX archive"
+            return result
 
     # Read manifest
     manifest_path = temp_dir / "manifest.json"
@@ -178,6 +201,8 @@ def download_and_extract(extension_id: str) -> CrxDownloadResult:
 
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8", errors="ignore"))
+        if not isinstance(manifest, dict):
+            raise ValueError("Expected a manifest object")
     except Exception:
         shutil.rmtree(temp_dir, ignore_errors=True)
         result.error = "Failed to parse manifest.json"

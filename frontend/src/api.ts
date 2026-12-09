@@ -1,54 +1,69 @@
 import type { ExtensionFinding, Recommendation, ScanRecord, WatchEntry } from "./types";
 import { getAIHeaders } from "./components/AISettings";
-
-const API_BASE = import.meta.env.VITE_MANIFESTGUARD_API_URL ?? "http://127.0.0.1:8000/api";
-
-/**
- * Local extension scanning reads Chrome's on-disk extension directory, so it
- * only works when the backend runs on the user's own machine. On a hosted
- * deployment (e.g. Render) the request can never succeed and would return a
- * 400, so we detect a remote backend and guide the user instead of firing it.
- */
-export function isLocalScanSupported(): boolean {
-  try {
-    const host = new URL(API_BASE, window.location.origin).hostname;
-    return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
-  } catch {
-    return false;
-  }
-}
-
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, init);
-  if (!response.ok) {
-    const message = await response.text();
-    throw new Error(message || `Request failed with ${response.status}`);
-  }
-  return response.json() as Promise<T>;
-}
+import { ApiError, fetchReport, request } from "./transport";
 
 export function listScans(): Promise<ScanRecord[]> {
   return request<ScanRecord[]>("/scans");
 }
 
-export function createOnlineScan(payload: {
-  extensions: Array<{
-    id: string;
-    name: string;
-    version: string;
-    description: string;
-    permissions: string[];
-    hostPermissions: string[];
-    enabled: boolean;
-    installType: string;
-  }>;
-  enableAi: boolean;
-}): Promise<ScanRecord> {
-  return request<ScanRecord>("/scans/online", {
+export type InstalledExtension = {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  permissions: string[];
+  hostPermissions: string[];
+  enabled: boolean;
+  installType: string;
+  homepageUrl?: string;
+};
+
+export function startInstalledScan(
+  extensions: InstalledExtension[], enableAi: boolean,
+): Promise<{ scanId: string }> {
+  return request("/scans/installed", {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...getAIHeaders() },
-    body: JSON.stringify(payload),
+    headers: { "Content-Type": "application/json", ...(enableAi ? getAIHeaders() : {}) },
+    body: JSON.stringify({ extensions, enableAi }),
   });
+}
+
+interface InstalledScanProgress {
+  status: string;
+  processed?: number;
+  total?: number;
+  error?: string;
+}
+
+export async function waitForInstalledScan(
+  scanId: string, onProgress: (message: string) => void, signal?: AbortSignal,
+): Promise<void> {
+  let consecutiveFailures = 0;
+  while (!signal?.aborted) {
+    let result: InstalledScanProgress;
+    try {
+      result = await request<InstalledScanProgress>(`/scans/installed/${scanId}`, { signal });
+      consecutiveFailures = 0;
+    } catch (error) {
+      if (signal?.aborted) return;
+      const temporary = error instanceof TypeError || (error instanceof ApiError && error.status >= 500);
+      if (!temporary || ++consecutiveFailures > 5) throw error;
+      onProgress("Reconnecting to the scan…");
+      await new Promise(resolve => window.setTimeout(resolve, Math.min(1000 * 2 ** consecutiveFailures, 8000)));
+      continue;
+    }
+    if (result.status === "completed") return;
+    if (result.status === "queued") onProgress("Waiting for a scan worker…");
+    else if (result.status !== "running") throw new Error(result.error || "The scan failed. Start a new scan to retry.");
+    else if (result.processed != null && result.total != null && result.total > 0) {
+      const extensions = result.total === 1 ? "extension" : "extensions";
+      onProgress(result.processed === result.total
+        ? "Preparing the scan report…"
+        : `Analyzed ${result.processed} of ${result.total} ${extensions}…`);
+    }
+    await new Promise(resolve => window.setTimeout(resolve, 2000));
+  }
+  signal?.throwIfAborted();
 }
 
 export function fetchScan(scanId: string): Promise<ScanRecord> {
@@ -67,8 +82,8 @@ export function fetchRecommendations(scanId: string, extensionId: string): Promi
   return request<Recommendation[]>(`/scans/${scanId}/extensions/${extensionId}/recommendations`);
 }
 
-export function reportUrl(scanId: string, formatName: "csv" | "json" | "html" | "pdf"): string {
-  return `${API_BASE}/scans/${scanId}/reports/${formatName}`;
+export function downloadReport(scanId: string, formatName: "csv" | "json" | "html" | "pdf"): Promise<Blob> {
+  return fetchReport(`/scans/${scanId}/reports/${formatName}`);
 }
 
 export function chatWithExtension(scanId: string, extensionId: string, message: string): Promise<{reply: string}> {
@@ -78,30 +93,12 @@ export function chatWithExtension(scanId: string, extensionId: string, message: 
     body: JSON.stringify({ message }),
   });
 }
-export async function scanLocalExtensions(enableAi: boolean = false): Promise<ScanRecord> {
-  const res = await fetch(`${API_BASE}/scans/local`, {
+export function scanSingleExtension(extensionId: string, enableAi: boolean = false): Promise<ScanRecord> {
+  return request("/scans/single", {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getAIHeaders() },
-    body: JSON.stringify({ enableAi })
-  });
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({ detail: 'Server error' }));
-    throw new Error(error.detail || `Server error: ${res.status}`);
-  }
-  return res.json();
-}
-
-export async function scanSingleExtension(extensionId: string, enableAi: boolean = false): Promise<ScanRecord> {
-  const res = await fetch(`${API_BASE}/scans/single`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getAIHeaders() },
+    headers: { 'Content-Type': 'application/json', ...(enableAi ? getAIHeaders() : {}) },
     body: JSON.stringify({ extensionId, enableAi }),
   });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: 'Scan failed' }));
-    throw new Error(err.detail || 'Scan failed');
-  }
-  return res.json();
 }
 
 // ── Watchlist / continuous monitoring ──────────────────────
@@ -113,7 +110,7 @@ export function listWatchlist(): Promise<WatchEntry[]> {
 export function addToWatchlist(extensionId: string): Promise<{ status: string; name?: string }> {
   return request("/watchlist", {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...getAIHeaders() },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ extensionId }),
   });
 }
@@ -124,30 +121,26 @@ export function removeFromWatchlist(extensionId: string): Promise<{ status: stri
 
 export function checkWatchedExtension(extensionId: string): Promise<{
   extensionId: string;
-  name: string;
-  version: string;
-  verdict: string;
+  status: 'complete' | 'source_unavailable' | 'superseded';
   newAlerts: Array<{ type: string; severity: string; message: string; at: string }>;
 }> {
   return request(`/watchlist/${extensionId}/check`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...getAIHeaders() },
   });
 }
 
 /** Extract extension ID from CWS URL or raw ID */
 export function parseExtensionInput(input: string): string | null {
   const trimmed = input.trim();
-  // Match raw 32-char ID (a-p lowercase)
   if (/^[a-p]{32}$/.test(trimmed)) return trimmed;
-  // Match Chrome Web Store URL
-  const urlMatch = trimmed.match(/chrome\.google\.com\/webstore\/detail\/[^/]*\/([a-p]{32})/);
-  if (urlMatch) return urlMatch[1];
-  // Match new CWS URL format
-  const newUrlMatch = trimmed.match(/chromewebstore\.google\.com\/detail\/[^/]*\/([a-p]{32})/);
-  if (newUrlMatch) return newUrlMatch[1];
-  // Try to find any 32-char ID in the string
-  const idMatch = trimmed.match(/([a-p]{32})/);
-  if (idMatch) return idMatch[1];
-  return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+    const prefix = url.hostname === "chromewebstore.google.com" ? "/detail/"
+      : url.hostname === "chrome.google.com" ? "/webstore/detail/" : null;
+    if (!prefix || !url.pathname.startsWith(prefix)) return null;
+    return url.pathname.slice(prefix.length).match(/^(?:[^/]+\/)?([a-p]{32})\/?$/)?.[1] ?? null;
+  } catch {
+    return null;
+  }
 }

@@ -1,5 +1,5 @@
 interface RiskGaugeProps {
-  score: number; // 0-100 where 0=safe, 100=dangerous
+  score: number;
 }
 
 function describeArc(cx: number, cy: number, r: number, startAngle: number, endAngle: number): string {
@@ -26,14 +26,14 @@ export default function RiskGauge({ score }: RiskGaugeProps) {
   const bgArc = describeArc(cx, cy, radius, 0, startAngle);
   const valueArc = describeArc(cx, cy, radius, scoreAngle, startAngle);
 
-  const color = clampedScore <= 30 ? 'var(--color-safe)'
-    : clampedScore <= 60 ? 'var(--color-caution)'
-    : 'var(--color-risk)';
+  const color = clampedScore < 30 ? 'var(--safe)'
+    : clampedScore < 60 ? 'var(--warn)'
+    : 'var(--danger)';
 
   return (
-    <div className="risk-gauge" aria-label={`Risk score: ${clampedScore} out of 100`}>
+    <div className="risk-gauge" aria-label={`Anomaly score: ${clampedScore} out of 100`}>
       <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img">
-        <path d={bgArc} fill="none" stroke="var(--surface-sunken)" strokeWidth="12" strokeLinecap="round" />
+        <path d={bgArc} fill="none" stroke="var(--bg-sunken)" strokeWidth="12" strokeLinecap="round" />
         {clampedScore > 0 && (
           <path d={valueArc} fill="none" stroke={color} strokeWidth="12" strokeLinecap="round" />
         )}
@@ -42,7 +42,7 @@ export default function RiskGauge({ score }: RiskGaugeProps) {
           {clampedScore}
         </text>
       </svg>
-      <div className="risk-gauge-label">Risk Score</div>
+      <div className="risk-gauge-label">Anomaly score</div>
     </div>
   );
 }

@@ -9,7 +9,7 @@ const VERDICT_LABELS: Record<string, string> = {
   moderate_risk: 'Moderate Risk',
   low_concern: 'Low Concern',
   trusted: 'Trusted',
-  unknown: 'Unknown',
+  unknown: 'Inconclusive',
 };
 
 export default function VerdictBadge({ verdict, size = 'md' }: VerdictBadgeProps) {
